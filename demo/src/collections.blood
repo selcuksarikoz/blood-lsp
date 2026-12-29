@@ -1,0 +1,20 @@
+namespace blood_demo
+
+pub fn sum_above(values: Vec<u64>, threshold: u64) -> u64 {
+    let total: u64 = 0
+    for value in values {
+        if value > threshold { total += value }
+    }
+    total
+}
+
+pub fn first_or(values: Vec<u64>, fallback: u64) -> u64 {
+    values.get(0) ?? fallback
+}
+
+test "collection traversal and fallbacks" {
+    assert sum_above([1, 5, 9], 3) == 14
+    assert sum_above([], 3) == 0
+    assert first_or([], 7) == 7
+    assert first_or([4, 8], 7) == 4
+}

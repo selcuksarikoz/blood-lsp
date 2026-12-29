@@ -153,16 +153,46 @@ if values.get_view(0) is .Some(value) {
 
 Binary arguments and environment overrides are supported. Explicit `initialization_options` take precedence over `settings`; `settings` are also forwarded as workspace configuration. Restart the language server after changing initialization options.
 
+## Other editors
+
+`blood-lsp` is a standalone stdio language server; the Zed extension is one client.
+To connect another LSP-capable editor, use:
+
+- Server command: `blood-lsp --stdio` (or an absolute path to the executable).
+- File extension: `.blood`; language/filetype identifier: `blood`.
+- Workspace root: the directory containing `workspace.blood` or `package.blood`.
+- Initialization options: the object under `lsp.blood-lsp.initialization_options` in the settings example above. The surrounding Zed settings keys are not part of LSP.
+
+The server advertises full-document synchronization and UTF-16 positions. Blood must be on the server process's PATH, or supplied with `--blood /absolute/path/to/blood`. Neovim and Emacs can launch it through their LSP clients; VS Code needs a language-client extension. Syntax highlighting, snippets and icons require separate editor integration. These editors have not been tested end to end.
+
 ## Troubleshooting
 
 - **Files show as Unknown:** confirm the development extension is installed and the file ends in `.blood`.
+- **Blood is missing:** the companion displays a warning with the [official installation guide](https://github.com/anomalyco/blood#get-started). Add `~/.blood/bin` to PATH and restart Zed, or set `lsp.blood-lsp.initialization_options.bloodPath`. Formatting and local completion remain available without Blood.
 - **Language server does not start:** use absolute paths for `binary.path` and `bloodPath` in the settings above if Zed does not inherit your shell PATH.
 - **Hover or definition is missing:** open a Blood package/workspace as the project root and run `blood check` there. The upstream server requires a working Blood installation.
-- **Lint or quick fixes are missing:** save the file first. The demo intentionally produces one advisory finding rather than an error.
+- **Lint or quick fixes are missing:** save the file first. The demo includes an intentional borrowing advice; standalone example exports can also produce lint warnings.
 
 ## Demo and verification
 
-Inside `demo/`, run `blood test`, `blood check`, `blood lint`, and `blood build`. The intentional `needless_get_cloned` advice in `strings.blood` demonstrates quick fixes. Zed tasks provide run/test/check/lint/build commands.
+The demo contains these examples:
+
+| File | Demonstrates |
+| --- | --- |
+| `src/main.blood` | Entry point, cross-file navigation and tests |
+| `src/strings.blood` | Borrowing lint and automatic fix |
+| `src/models.blood` | Derived equality, structs, enum payloads and interpolation |
+| `src/collections.blood` | Iteration, accumulation and fallback values |
+| `src/errors.blood` | Typed failures, propagation and catch recovery |
+| `src/services.blood` | File services and tests using in-memory storage |
+
+Inside `demo/`, run `blood test`, `blood check`, `blood lint`, and `blood build`. The intentional `needless_get_cloned` advice in `strings.blood` demonstrates quick fixes. Open `demo/` itself as the Zed project (`zed demo` from the repository root) so its `.zed/tasks.json` is loaded and `$ZED_WORKTREE_ROOT` points at the Blood package. Opening only the repository root does not load the nested worktree task list.
+
+Use `task: spawn` to select one of nine Blood tasks: run, package test/check/lint, build, current-file test/check, lint-fix preview, or toolchain version. Code tasks save edited buffers first, reuse their terminal, and keep output visible; the version task does not save. Current-file tasks require an active `.blood` source file. The preview task uses `lint --fix --dry-run` and does not apply fixes. Blood can return exit code 1 when warnings remain unfixed; inspect the retained output for details.
+
+Demo settings select `blood-lsp` explicitly and use four spaces consistently in the editor and formatter. Tasks use `blood` from the terminal PATH; an LSP-only `bloodPath` override does not change task commands. If necessary, configure your shell PATH or change the task command locally to your Blood executable. No machine-specific absolute paths are committed.
+
+Current-file task labels show the relative target path. Zed's `task: rerun` reuses the previously captured file by default; use `task: spawn` to target the newly active file. File paths are passed as separate `args` entries, following [Zed's variable quoting guidance](https://zed.dev/docs/tasks#variable-quoting).
 
 ```sh
 cargo test --locked
@@ -175,6 +205,14 @@ BLOOD_EXAMPLES=/path/to/examples cargo test --manifest-path tools/blood-lsp/Carg
 Development installation and syntax highlighting have been verified in Zed. Hover, definition and lint/fix round-trip have passed real-toolchain protocol tests. Other editor interactions have not yet been fully verified.
 
 The real-toolchain tests require `blood` on PATH. The normal suite uses a fake child process and does not require Blood.
+
+To measure local request latency, run:
+
+```sh
+cargo test --locked --release --manifest-path tools/blood-lsp/Cargo.toml local_request_latency -- --ignored --nocapture
+```
+
+This reports median and p95 stdio round-trip times for completion, highlights and formatting on generated documents of roughly 4 KB, 38 KB and 398 KB, with five warm-up requests and 50 measured requests per case. It excludes upstream compiler and lint latency, and does not impose machine-dependent CI timing thresholds. Native release builds optimize for speed (`opt-level = 3`).
 
 ## Packaging and publishing
 
@@ -190,6 +228,7 @@ For the Zed registry, publish this repository, verify a development install, and
 - Formatting is line-oriented and does not reflow code. Multiline literal content is preserved.
 - Lint reads disk content and runs only when it matches the buffer. `runOnChange` only re-lints once the buffer matches disk.
 - Quick fixes temporarily run Blood's fixer on the real file and restore its bytes; they are offered only for clean buffers.
+- Uncached quick fixes wait for the external fixer on the request thread; a slow fixer can delay other requests. Lint subprocesses currently have no timeout.
 - Blood must be installed separately. Automatic companion downloads are not implemented; full Zed UI verification is pending.
 
 MIT licensed. Upstream language query attribution is retained in `languages/blood/LICENSE`.

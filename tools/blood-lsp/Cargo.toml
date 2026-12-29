@@ -26,7 +26,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [profile.release]
-opt-level = "z"
+# This native server runs on every editor request; prioritize latency over size.
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true

@@ -18,6 +18,58 @@ use serde_json::{json, Value};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Measures local protocol round trips, excluding the compiler and disk lint.
+/// Run with --release --ignored --nocapture; timings are not CI assertions.
+#[test]
+#[ignore = "manual latency benchmark"]
+fn local_request_latency() {
+    let project = TempProject::new("latency");
+    let mut c = Client::spawn(&["--no-child"], &[]);
+    c.initialize(&project.root_uri(), json!({"lint": {"enable": false}}));
+    let uri = project.uri("src/main.blood");
+    for declarations in [100, 1000, 10000] {
+        let mut source = String::new();
+        for i in 0..declarations {
+            source.push_str(&format!("pub fn value_{i}() -> u64 {{\n    {i}\n}}\n"));
+        }
+        source.push_str("pub fn main() {\n    val\n}\n");
+        c.did_open(&uri, 1, &source);
+        for method in [
+            "textDocument/completion",
+            "textDocument/documentHighlight",
+            "textDocument/formatting",
+        ] {
+            let params = json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": declarations * 3 + 1, "character": 7},
+                "options": {"tabSize": 4, "insertSpaces": true}
+            });
+            let mut times = Vec::new();
+            for sample in 0..55 {
+                let start = Instant::now();
+                let response = c.request(method, params.clone());
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                assert!(response.get("error").is_none(), "{response}");
+                if sample >= 5 {
+                    times.push(elapsed);
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            eprintln!(
+                "{method}: {} bytes, median={:.3}ms p95={:.3}ms",
+                source.len(),
+                times[25],
+                times[47]
+            );
+        }
+        c.notify(
+            "textDocument/didClose",
+            json!({"textDocument": {"uri": uri}}),
+        );
+    }
+    c.shutdown_and_exit();
+}
+
 fn blood_lsp_bin() -> &'static str {
     env!("CARGO_BIN_EXE_blood-lsp")
 }
@@ -1904,5 +1956,24 @@ fn real_blood_lint_fix_round_trip() {
         source,
         "fix must restore original bytes"
     );
+    c.shutdown_and_exit();
+}
+
+#[test]
+fn missing_blood_shows_install_guidance_after_initialize() {
+    let project = TempProject::new("missing_blood_warning");
+    let missing = project.path("missing-blood");
+    let mut c = Client::spawn(&["--blood", missing.to_str().unwrap()], &[]);
+    let init = c.initialize(&project.root_uri(), json!({}));
+    assert_eq!(
+        init["result"]["capabilities"]["documentFormattingProvider"],
+        true
+    );
+    let warning = c.wait_method("window/showMessage");
+    assert_eq!(warning["params"]["type"], 2);
+    let message = warning["params"]["message"].as_str().unwrap();
+    assert!(message.contains("https://github.com/anomalyco/blood#get-started"));
+    assert!(message.contains("bloodPath"));
+    assert!(message.contains("PATH"));
     c.shutdown_and_exit();
 }

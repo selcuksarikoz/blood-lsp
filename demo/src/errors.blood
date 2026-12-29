@@ -1,0 +1,19 @@
+namespace blood_demo
+
+pub struct EmptyName {}
+
+pub fn greet(name: str) -> str fails { EmptyName } {
+    if name.is_empty() { fail EmptyName {} }
+    "Hello, $name!"
+}
+
+pub fn greet_or_guest(name: str) -> str {
+    greet(name) catch {
+        EmptyName { .. } => "Hello, guest!"
+    }
+}
+
+test "typed failures and recovery" {
+    assert greet("Blood")? == "Hello, Blood!"
+    assert greet_or_guest("") == "Hello, guest!"
+}

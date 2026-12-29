@@ -1,0 +1,14 @@
+namespace blood_demo
+
+pub fn read_limit() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("limit.txt") ?? "10"
+    std.num.parse_u64(text.trim()) ?? 10
+}
+
+test "file service replaced with in-memory storage" {
+    provide { std.sys.MemFs } {
+        assert read_limit() == 10
+        std.sys.write_text("limit.txt", "25\n")?
+        assert read_limit() == 25
+    }
+}

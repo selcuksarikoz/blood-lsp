@@ -242,6 +242,7 @@ pub struct Inner {
     next_srv_req: AtomicU64,
     srv_requests: Mutex<HashMap<String, Value>>,
     initialized: AtomicBool,
+    startup_warning: Mutex<Option<String>>,
     shutdown_requested: AtomicBool,
     lint_tx: Sender<LintJob>,
 }
@@ -365,7 +366,15 @@ impl Inner {
             .stderr(Stdio::piped());
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(_) => return false,
+            Err(error) => {
+                let message = if error.kind() == std::io::ErrorKind::NotFound {
+                    format!("Blood executable '{blood}' was not found. Install Blood from https://github.com/anomalyco/blood#get-started. Add ~/.blood/bin to PATH and restart Zed, or set lsp.blood-lsp.initialization_options.bloodPath to the executable's absolute path. Formatting and local completion remain available; compiler navigation and lint require Blood.")
+                } else {
+                    format!("Could not start Blood executable '{blood}': {error}. Check executable permissions and lsp.blood-lsp.initialization_options.bloodPath, then restart the language server.")
+                };
+                *self.startup_warning.lock().unwrap() = Some(message);
+                return false;
+            }
         };
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -1158,6 +1167,15 @@ fn handle_client_message(inner: &Arc<Inner>, msg: Value) {
                 inner.shutdown();
                 std::process::exit(0);
             }
+            "initialized" => {
+                inner.forward_raw(&msg);
+                if let Some(message) = inner.startup_warning.lock().unwrap().take() {
+                    inner.send_notification(
+                        "window/showMessage",
+                        json!({"type": 2, "message": message}),
+                    );
+                }
+            }
             "textDocument/didOpen" => inner.on_did_open(&msg),
             "textDocument/didChange" => inner.on_did_change(&msg),
             "textDocument/didSave" => inner.on_did_save(&msg),
@@ -1196,6 +1214,7 @@ pub fn run(opts: ServerOptions) {
         next_srv_req: AtomicU64::new(0),
         srv_requests: Mutex::new(HashMap::new()),
         initialized: AtomicBool::new(false),
+        startup_warning: Mutex::new(None),
         shutdown_requested: AtomicBool::new(false),
         lint_tx: tx,
     });
