@@ -1,0 +1,42 @@
+[
+  {
+    "label": "Blood: run",
+    "command": "blood",
+    "args": [
+      "run"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "Blood: test",
+    "command": "blood",
+    "args": [
+      "test"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "Blood: check",
+    "command": "blood",
+    "args": [
+      "check"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "Blood: lint",
+    "command": "blood",
+    "args": [
+      "lint"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "Blood: build",
+    "command": "blood",
+    "args": [
+      "build"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  }
+]

@@ -1,0 +1,9 @@
+namespace blood_demo
+
+/// Intentionally clones a borrowed string to demonstrate the lint quick fix.
+pub fn first_length(values: Vec<str>) -> u64 {
+    match values.get_cloned(0) {
+        .Some(value) => value.len()
+        .None => 0
+    }
+}

@@ -1,0 +1,8 @@
+/target/
+/tools/blood-lsp/target/
+/extension.wasm
+/grammars/
+.DS_Store
+/dist/
+/tools/blood-lsp/target-*/
+/demo/.blood/

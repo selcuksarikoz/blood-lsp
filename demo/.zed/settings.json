@@ -1,0 +1,9 @@
+{
+  "languages": {"Blood": {"format_on_save": "on", "formatter": "language_server"}},
+  "lsp": {"blood-lsp": {"initialization_options": {
+    "formatter": {"indentWidth": 4},
+    "lint": {"enable": true, "runOnChange": false},
+    "completion": {"enable": true},
+    "documentHighlight": {"enable": true}
+  }}}
+}

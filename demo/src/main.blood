@@ -1,0 +1,10 @@
+namespace blood_demo
+
+pub fn main() -> u8 {
+    if first_length(["Blood", "Zed"]) == 5 { 0 } else { 1 }
+}
+
+test "first string length" {
+    assert first_length(["Blood"]) == 5
+    assert first_length([]) == 0
+}

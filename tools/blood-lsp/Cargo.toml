@@ -1,0 +1,33 @@
+[package]
+name = "blood-lsp"
+version = "0.1.0"
+edition = "2021"
+description = "Enhanced language server for Blood: formatting, lint diagnostics, completion and document highlight on top of `blood lsp`"
+license = "MIT"
+repository = "https://github.com/selcuksarikoz/blood-lsp"
+
+[[bin]]
+name = "blood-lsp"
+path = "src/main.rs"
+
+# Test helper that imitates the `blood` binary (`blood lsp --stdio`, `blood lint --json`, ...).
+# It is only built for tests; release builds pass `--bin blood-lsp`.
+[[bin]]
+name = "fake-blood"
+path = "tests/support/fake_blood.rs"
+required-features = ["fake-blood"]
+
+[features]
+default = ["fake-blood"]
+fake-blood = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

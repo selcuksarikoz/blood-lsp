@@ -1,0 +1,5 @@
+Package {
+    name: "blood_demo"
+    entry: "blood_demo.main"
+    src: "src"
+}

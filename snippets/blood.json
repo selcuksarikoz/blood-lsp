@@ -1,0 +1,282 @@
+{
+  "Function": {
+    "prefix": "fn",
+    "body": "pub fn ${1:name}(${2}) -> ${3:u64} {\n    $0\n}",
+    "description": "Function"
+  },
+  "Main": {
+    "prefix": "main",
+    "body": "pub fn main() -> u8 {\n    $0\n    0\n}",
+    "description": "Main"
+  },
+  "Struct": {
+    "prefix": "struct",
+    "body": "@derive(${1:Copy})\npub struct ${2:Name} {\n    pub ${3:value}: ${4:u64}\n}\n$0",
+    "description": "Struct"
+  },
+  "Enum": {
+    "prefix": "enum",
+    "body": "pub enum ${1:Name} {\n    ${2:First}\n    ${3:Second}\n}\n$0",
+    "description": "Enum"
+  },
+  "Match": {
+    "prefix": "match",
+    "body": "match ${1:value} {\n    ${2:.Some(v)} => ${3:v}\n    ${4:.None} => $0\n}",
+    "description": "Match"
+  },
+  "Test": {
+    "prefix": "test",
+    "body": "test \"${1:description}\" {\n    $0\n}",
+    "description": "Test"
+  },
+  "For": {
+    "prefix": "for",
+    "body": "for ${1:i} in ${2:0..10} {\n    $0\n}",
+    "description": "For"
+  },
+  "If let": {
+    "prefix": "iflet",
+    "body": "if ${1:value} is .Some(${2:v}) {\n    $0\n}",
+    "description": "If let"
+  },
+  "Provide": {
+    "prefix": "provide",
+    "body": "provide { ${1:std.sys.Host} } {\n    $0\n}",
+    "description": "Provide"
+  },
+  "Try catch": {
+    "prefix": "try",
+    "body": "try {\n    ${1:operation()}?\n} catch {\n    ${2:Error} { .. } => $0\n}",
+    "description": "Try catch"
+  },
+  "Namespace": {
+    "prefix": "namespace",
+    "body": "namespace ${1:name}\n\n$0",
+    "description": "Namespace"
+  },
+  "Private function": {
+    "prefix": "pfn",
+    "body": "priv fn ${1:name}(${2}) -> ${3:u64} {\n    $0\n}",
+    "description": "Private helper function"
+  },
+  "Generic function": {
+    "prefix": "gfn",
+    "body": "pub fn ${1:name}<${2:T}>(move ${3:value}: $2) -> $2 {\n    ${0:value}\n}\n$0",
+    "description": "Generic function with linked type placeholders"
+  },
+  "Fallible function": {
+    "prefix": "ffn",
+    "body": "pub fn ${1:name}(${2}) -> ${3:u64} fails { ${4:NotFound} } {\n    $0\n}",
+    "description": "Function declaring its failure set"
+  },
+  "Service dependent function": {
+    "prefix": "sfn",
+    "body": "pub fn ${1:name}(${2}) needs { ${3:std.sys.Stdio} } fails { ${4:std.sys.IoError} } {\n    $0\n}",
+    "description": "Function declaring services and failures"
+  },
+  "Host main": {
+    "prefix": "mainhost",
+    "body": "pub fn main() fails { std.sys.IoError } {\n    provide { std.sys.Host } {\n        std.sys.Stdio.write_out(\"${1:Hello, Blood!}\\n\")?\n        $0\n    }\n}",
+    "description": "Main with host services and standard output"
+  },
+  "Constant": {
+    "prefix": "const",
+    "body": "pub const ${1:NAME}: ${2:u64} = ${3:0}\n$0",
+    "description": "Typed public constant"
+  },
+  "Type alias": {
+    "prefix": "type",
+    "body": "pub type ${1:Name} = ${2:u64}\n$0",
+    "description": "Public type alias"
+  },
+  "Error struct": {
+    "prefix": "error",
+    "body": "pub struct ${1:Error} {\n    pub ${2:message}: str\n}\n$0",
+    "description": "Structured failure payload"
+  },
+  "Enum with payload": {
+    "prefix": "enump",
+    "body": "pub enum ${1:Event} {\n    ${2:Message} { ${3:text}: str }\n    ${4:Done}\n}\n$0",
+    "description": "Enum with payload and empty variants"
+  },
+  "JSON struct": {
+    "prefix": "jsonstruct",
+    "body": "@derive(std.Json)\npub struct ${1:Record} {\n    pub ${2:name}: str\n    pub ${3:count}: u64\n}\n$0",
+    "description": "JSON serializable record"
+  },
+  "Equality struct": {
+    "prefix": "eqstruct",
+    "body": "@derive(Copy, Eq)\npub struct ${1:Point} {\n    pub x: ${2:i64}\n    pub y: $2\n}\n$0",
+    "description": "Copyable value type with equality"
+  },
+  "If": {
+    "prefix": "if",
+    "body": "if ${1:condition} {\n    $0\n}",
+    "description": "Conditional block"
+  },
+  "If else": {
+    "prefix": "ife",
+    "body": "if ${1:condition} {\n    ${2}\n} else {\n    $0\n}",
+    "description": "Conditional with alternative"
+  },
+  "While": {
+    "prefix": "while",
+    "body": "while ${1:condition} {\n    $0\n}",
+    "description": "Conditional loop"
+  },
+  "For values": {
+    "prefix": "forv",
+    "body": "for ${1:value} in ${2:values} {\n    $0\n}",
+    "description": "Iterate collection values"
+  },
+  "For mutable values": {
+    "prefix": "formut",
+    "body": "for ${1:value} in mut ${2:values} {\n    $0\n}",
+    "description": "Iterate a collection with exclusive access"
+  },
+  "State loop": {
+    "prefix": "loopstate",
+    "body": "loop (${1:i}: ${2:u64} = ${3:0}) {\n    if $1 >= ${4:10} { break }\n    ${0}\n    continue($1 + 1)\n}\n$0",
+    "description": "Loop carrying explicit state"
+  },
+  "Guard option": {
+    "prefix": "letsome",
+    "body": "let .Some(${1:value}) = ${2:option} else {\n    return ${3:0}\n}\n$0",
+    "description": "Unwrap Option with an early return"
+  },
+  "Match result": {
+    "prefix": "matchresult",
+    "body": "match ${1:result} {\n    .Ok(${2:value}) => ${3:value}\n    .Err(${4:error}) => $0\n}",
+    "description": "Handle both Result variants"
+  },
+  "Fail": {
+    "prefix": "fail",
+    "body": "fail ${1:Error} { ${2:message}: ${3:\"invalid input\"} }$0",
+    "description": "Raise a structured failure"
+  },
+  "Fallback": {
+    "prefix": "fallback",
+    "body": "${1:operation()} ?? ${2:0}$0",
+    "description": "Supply a fallback for a failing operation"
+  },
+  "Try result": {
+    "prefix": "tryresult",
+    "body": "let ${1:result} = try ${2:operation()}\n$0",
+    "description": "Capture a failing call as a Result"
+  },
+  "Defer": {
+    "prefix": "defer",
+    "body": "defer {\n    ${1:cleanup()}\n}\n$0",
+    "description": "Cleanup on structured scope exit"
+  },
+  "Error defer": {
+    "prefix": "errdefer",
+    "body": "errdefer {\n    ${1:cleanup()}\n}\n$0",
+    "description": "Cleanup on failure"
+  },
+  "Arena scope": {
+    "prefix": "arena",
+    "body": "provide { std.mem.Arena } {\n    $0\n}",
+    "description": "Supply arena storage for scoped allocations"
+  },
+  "Vector": {
+    "prefix": "vec",
+    "body": "let ${1:values}: Vec<${2:u64}> = []\n$0",
+    "description": "Empty typed vector"
+  },
+  "Vector capacity": {
+    "prefix": "veccap",
+    "body": "let ${1:values} = Vec.with_capacity<${2:u64}>(${3:16})\n$0",
+    "description": "Reserve vector capacity"
+  },
+  "Map": {
+    "prefix": "mapnew",
+    "body": "let ${1:lookup} = Map.new<${2:str}, ${3:u64}>()\n$0",
+    "description": "Empty typed map"
+  },
+  "Set": {
+    "prefix": "setnew",
+    "body": "let ${1:seen} = Set.new<${2:str}>()\n$0",
+    "description": "Empty typed set"
+  },
+  "Borrow vector element": {
+    "prefix": "getview",
+    "body": "if ${1:values}.get_view(${2:0}) is .Some(${3:value}) {\n    $0\n}",
+    "description": "Borrow an element without cloning"
+  },
+  "Filter collection": {
+    "prefix": "filter",
+    "body": "${1:values}.filter { ${2:value} => ${3:value > 0} }$0",
+    "description": "Filter with a closure"
+  },
+  "Sort collection": {
+    "prefix": "sort",
+    "body": "${1:values}.sort()\n$0",
+    "description": "Sort a collection in place"
+  },
+  "Read text": {
+    "prefix": "readtext",
+    "body": "let ${1:text} = std.sys.Fs.read_text(${2:path})?\n$0",
+    "description": "Read UTF-8 text; requires Fs, IoError and Malformed"
+  },
+  "Write text": {
+    "prefix": "writetext",
+    "body": "std.sys.write_text(${1:path}, ${2:text})?\n$0",
+    "description": "Write text; requires Fs and IoError"
+  },
+  "Write stdout": {
+    "prefix": "stdout",
+    "body": "std.sys.Stdio.write_out(${1:\"hello\\n\"})?\n$0",
+    "description": "Write standard output; requires Stdio and IoError"
+  },
+  "Command arguments": {
+    "prefix": "args",
+    "body": "let ${1:args} = std.os.args()\n$0",
+    "description": "Read arguments; index zero is the first user argument"
+  },
+  "JSON encode": {
+    "prefix": "jsonencode",
+    "body": "let ${1:json} = std.json.encode(${2:value})\n$0",
+    "description": "Encode a value deriving std.Json"
+  },
+  "JSON decode": {
+    "prefix": "jsondecode",
+    "body": "let ${1:value} = std.json.decode<${2:Record}>(${3:text})?\n$0",
+    "description": "Decode JSON; propagates std.json.Bad"
+  },
+  "Parse integer": {
+    "prefix": "parseu64",
+    "body": "let ${1:value} = std.num.parse_u64(${2:text})?\n$0",
+    "description": "Parse integer; propagates Malformed and Overflow"
+  },
+  "Assert": {
+    "prefix": "assert",
+    "body": "assert ${1:condition}\n$0",
+    "description": "Assert a condition inside a test"
+  },
+  "Assert equality": {
+    "prefix": "asserteq",
+    "body": "assert ${1:actual} == ${2:expected}\n$0",
+    "description": "Assert equal values inside a test"
+  },
+  "Test with host": {
+    "prefix": "testhost",
+    "body": "test \"${1:description}\" provide { std.sys.Host } {\n    $0\n}",
+    "description": "Test supplied with host services"
+  },
+  "Documentation": {
+    "prefix": "doc",
+    "body": "/// ${1:Summary.}\n$0",
+    "description": "Documentation comment"
+  },
+  "Debug value": {
+    "prefix": "dbg",
+    "body": "dbg(${1:value})$0",
+    "description": "Inspect a value on stderr during development"
+  },
+  "Service": {
+    "prefix": "service",
+    "body": "pub service ${1:Clock} {\n    fn ${2:now}() -> ${3:u64}\n}\n$0",
+    "description": "Service interface"
+  }
+}
