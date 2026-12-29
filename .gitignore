@@ -1,8 +1,21 @@
+# Rust build outputs
 /target/
 /tools/blood-lsp/target/
+/tools/blood-lsp/target-*/
+
+# Zed development-extension artifacts
 /extension.wasm
 /grammars/
-.DS_Store
+
+# Release archives and Blood demo outputs
 /dist/
-/tools/blood-lsp/target-*/
 /demo/.blood/
+/demo/blood_demo
+/demo/blood_demo.exe
+
+# Local environment and OS metadata
+.env
+.env.*
+!.env.example
+!.env.sample
+.DS_Store
