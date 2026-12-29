@@ -1,0 +1,31 @@
+{
+  "$schema": "https://zed.dev/schema/icon_themes/v0.3.0.json",
+  "name": "Blood Icons",
+  "author": "Selcuk Sarikoz",
+  "themes": [
+    {
+      "name": "Blood Icons Dark",
+      "appearance": "dark",
+      "file_suffixes": {
+        "blood": "blood"
+      },
+      "file_icons": {
+        "blood": {
+          "path": "./icons/blood.svg"
+        }
+      }
+    },
+    {
+      "name": "Blood Icons Light",
+      "appearance": "light",
+      "file_suffixes": {
+        "blood": "blood"
+      },
+      "file_icons": {
+        "blood": {
+          "path": "./icons/blood.svg"
+        }
+      }
+    }
+  ]
+}

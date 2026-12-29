@@ -19,3 +19,7 @@
 !.env.example
 !.env.sample
 .DS_Store
+
+# Local planning notes
+/plan.md
+/.plan.md

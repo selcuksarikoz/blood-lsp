@@ -61,7 +61,7 @@
   },
   "Generic function": {
     "prefix": "gfn",
-    "body": "pub fn ${1:name}<${2:T}>(move ${3:value}: $2) -> $2 {\n    ${0:value}\n}\n$0",
+    "body": "pub fn ${1:name}<${2:T}>(move ${3:value}: $2) -> $2 {\n    $3\n}\n$0",
     "description": "Generic function with linked type placeholders"
   },
   "Fallible function": {
@@ -136,7 +136,7 @@
   },
   "State loop": {
     "prefix": "loopstate",
-    "body": "loop (${1:i}: ${2:u64} = ${3:0}) {\n    if $1 >= ${4:10} { break }\n    ${0}\n    continue($1 + 1)\n}\n$0",
+    "body": "loop (${1:i}: ${2:u64} = ${3:0}) {\n    if $1 >= ${4:10} { break }\n    ${5}\n    continue($1 + 1)\n}\n$0",
     "description": "Loop carrying explicit state"
   },
   "Guard option": {
