@@ -344,6 +344,12 @@ impl Inner {
                 return p;
             }
         }
+        if find_on_path("blood").is_some() {
+            return "blood".to_string();
+        }
+        if let Some(found) = default_blood_location() {
+            return found.to_string_lossy().into_owned();
+        }
         "blood".to_string()
     }
 
@@ -1627,6 +1633,34 @@ fn lint_loop(inner: Arc<Inner>, rx: Receiver<LintJob>) {
     }
 }
 
+fn find_on_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{binary}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn default_blood_location() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let candidates = [
+        home.join(".blood/bin/blood"),
+        home.join(".local/blood/blood"),
+        home.join(".local/bin/blood"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 fn is_empty_location(result: Option<&Value>) -> bool {
     match result {
         None | Some(Value::Null) => true,
@@ -1673,16 +1707,8 @@ fn index_loop(inner: Arc<Inner>, rx: Receiver<IndexJob>) {
             continue;
         };
         let blood = inner.resolve_blood();
-        if load_std && !inner.symbols.lock().unwrap().std_loaded() {
-            if let Ok(entries) =
-                symbols::fetch_map_symbols(&blood, &root, Some("std.*"), &inner.shutdown_requested)
-            {
-                inner.symbols.lock().unwrap().set_std_symbols(entries);
-            }
-        }
-        if inner.shutdown_requested.load(Ordering::Relaxed) {
-            return;
-        }
+        // Index workspace symbols first (~40ms) so local definitions like `Status`
+        // become available almost immediately even before `std.*` finishes loading.
         if root.join("package.blood").is_file() || root.join("workspace.blood").is_file() {
             if let Ok(entries) =
                 symbols::fetch_map_symbols(&blood, &root, None, &inner.shutdown_requested)
@@ -1691,7 +1717,17 @@ fn index_loop(inner: Arc<Inner>, rx: Receiver<IndexJob>) {
                     .symbols
                     .lock()
                     .unwrap()
-                    .set_workspace_symbols(root, entries);
+                    .set_workspace_symbols(root.clone(), entries);
+            }
+        }
+        if inner.shutdown_requested.load(Ordering::Relaxed) {
+            return;
+        }
+        if load_std && !inner.symbols.lock().unwrap().std_loaded() {
+            if let Ok(entries) =
+                symbols::fetch_map_symbols(&blood, &root, Some("std.*"), &inner.shutdown_requested)
+            {
+                inner.symbols.lock().unwrap().set_std_symbols(entries);
             }
         }
     }
