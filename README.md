@@ -7,9 +7,13 @@ Repository: https://github.com/selcuksarikoz/blood-lsp
 
 The companion proxies `blood lsp --stdio` for hover, definitions, symbols and compiler diagnostics. It adds document/range formatting, lint diagnostics and live quick fixes, signature help, inlay hints, scope-aware references and workspace rename, document highlights, and a cached symbol index (via `blood map` / `blood show`) for dotted path completion (`std.`, `std.sys.`, `std.sys.Fs.`), built-in/inferred receiver method completion, shorthand `.Variant` and struct-literal completion, per-segment hover on qualified paths, and generated read-only `std` reference stubs for go-to-definition. The Zed extension also ships syntax-highlighted completion/symbol labels, gutter run buttons (`main`, `test`, `prop`), built-in Blood tasks, Vim text objects, 56 snippets, and official Dark/Light Blood file icon themes. Syntax queries are from Blood v0.0.26, with a pinned Tree-sitter grammar.
 
-## Local installation
+## Installation
 
-Install Rust, Zed and Blood 0.0.26. Ensure `blood` is on PATH.
+Once installed in Zed, the extension automatically downloads a prebuilt `blood-lsp` binary from GitHub Releases (macOS ARM64/x86-64, Linux x86-64) if `blood-lsp` is not on `PATH` or configured via `lsp.blood-lsp.binary.path`. If `blood` is not on `PATH`, it also downloads the matching official `anomalyco/blood` toolchain release (following `toolchain` in `workspace.blood`/`package.blood` when pinned; disable with `"downloadBlood": false`).
+
+### Local development
+
+Install Rust and Zed (Blood is optional if you let the extension download it, or install Blood and put `~/.blood/bin` on `PATH`).
 
 ```sh
 git clone https://github.com/selcuksarikoz/blood-lsp.git
@@ -19,7 +23,7 @@ scripts/install-local.sh
 cargo build --locked --target wasm32-wasip2 --release
 ```
 
-Add `~/.local/bin` to PATH, or configure `lsp.blood-lsp.binary.path` with the absolute path to the installed binary. In Zed's command palette, run `zed: install dev extension`, select this repository, then open `demo/` as a project. Disable any other Blood extension if it conflicts.
+Add `~/.local/bin` to `PATH`, or configure `lsp.blood-lsp.binary.path` with the absolute path to the installed binary. In Zed's command palette, run `zed: install dev extension`, select this repository, then open `demo/` as a project. Disable any other Blood extension if it conflicts.
 
 ## File icon
 
@@ -160,6 +164,7 @@ if values.get_view(0) is .Some(value) {
       "binary": {"path": "/absolute/path/to/blood-lsp"},
       "initialization_options": {
         "bloodPath": "/absolute/path/to/blood",
+        "downloadBlood": true,
         "formatter": {"indentWidth": 4, "useTabs": false, "maxBlankLines": 1},
         "lint": {"enable": true, "runOnChange": false, "debounceMs": 300, "timeoutMs": 10000},
         "completion": {"enable": true},
@@ -187,11 +192,11 @@ The server advertises full-document synchronization and UTF-16 positions. Blood 
 
 ## Troubleshooting
 
-- **Files show as Unknown:** confirm the development extension is installed and the file ends in `.blood`.
-- **Blood is missing:** the companion displays a warning with the [official installation guide](https://github.com/anomalyco/blood#get-started). Add `~/.blood/bin` to PATH and restart Zed, or set `lsp.blood-lsp.initialization_options.bloodPath`. Formatting and local completion remain available without Blood.
-- **Language server does not start:** use absolute paths for `binary.path` and `bloodPath` in the settings above if Zed does not inherit your shell PATH.
-- **Hover or definition is missing:** open a Blood package/workspace as the project root and run `blood check` there. The upstream server requires a working Blood installation.
-- **Lint or quick fixes are missing:** save the file first. The demo includes an intentional borrowing advice; standalone example exports can also produce lint warnings.
+- **Files show as Unknown:** confirm the extension is installed and the file ends in `.blood`.
+- **Blood is missing:** `blood-lsp` checks `bloodPath`, `$BLOOD_BIN`, `PATH`, `~/.blood/bin/blood`, `~/.local/blood/blood`, and the extension's auto-downloaded toolchain fallback. If none is available (for example, offline or with `"downloadBlood": false`), it displays a warning with the [official installation guide](https://github.com/anomalyco/blood#get-started). Local formatting, completion, signature help, inlay hints, references and rename still work without Blood.
+- **Language server does not start:** use absolute paths for `binary.path` and `bloodPath` if Zed does not inherit your shell `PATH` and automatic downloads are blocked.
+- **Hover or definition is missing:** open a Blood package/workspace as the project root and run `blood check` there.
+- **Lint or quick fixes are missing:** compiler quick fixes (`needs`, `fails`, `mut`/`move`, `let mut`, typos, missing fields) work live on unsaved buffers; `blood lint` diagnostics and `blood lint --fix` actions run after saving the file.
 
 ## Demo and verification
 
@@ -222,7 +227,7 @@ cargo test --manifest-path tools/blood-lsp/Cargo.toml real_blood -- --ignored
 BLOOD_EXAMPLES=/path/to/examples cargo test --manifest-path tools/blood-lsp/Cargo.toml examples_are_idempotent -- --ignored
 ```
 
-Development installation and syntax highlighting have been verified in Zed. Hover, definition, `std` path completion, per-segment hover, stub navigation and lint/fix round-trip have passed real-toolchain protocol tests. Other editor interactions have not yet been fully verified.
+Development installation, syntax highlighting, completion, hover, definition and quick fixes have been verified in Zed. Protocol tests cover `std` path completion, per-segment hover, stub navigation, live compiler quick fixes, signature help, inlay hints, references, rename, and `blood lint --fix` round-trips.
 
 The real-toolchain tests require `blood` on PATH. The normal suite uses a fake child process and does not require Blood.
 
