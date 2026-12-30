@@ -487,7 +487,7 @@ fn initialize_merges_child_capabilities_and_forwards_requests() {
     assert_eq!(caps["documentHighlightProvider"], true);
     assert_eq!(
         caps["completionProvider"]["triggerCharacters"],
-        json!(["@"])
+        json!(["@", "."])
     );
     assert_eq!(
         caps["codeActionProvider"]["codeActionKinds"],
@@ -593,7 +593,7 @@ fn initialize_without_child_serves_local_features_and_fallbacks() {
     assert_eq!(caps["documentHighlightProvider"], true);
     assert_eq!(
         caps["completionProvider"]["triggerCharacters"],
-        json!(["@"])
+        json!(["@", "."])
     );
     assert_eq!(
         caps["codeActionProvider"]["codeActionKinds"],
@@ -717,7 +717,7 @@ fn initialize_with_missing_binary_and_child_init_failure_fall_back() {
     assert_eq!(r["serverInfo"]["name"], "blood-lsp");
     assert_eq!(
         r["capabilities"]["completionProvider"]["triggerCharacters"],
-        json!(["@"])
+        json!(["@", "."])
     );
     assert!(r["capabilities"].get("hoverProvider").is_none());
     // The child is still alive and serves forwarded requests.
@@ -1000,7 +1000,7 @@ fn completion_and_document_highlight_via_protocol() {
     let resp = c.initialize(&project.root_uri(), Value::Null);
     assert_eq!(
         resp["result"]["capabilities"]["completionProvider"]["triggerCharacters"],
-        json!(["@"])
+        json!(["@", "."])
     );
     let uri = project.uri("src/main.blood");
 
@@ -1347,24 +1347,16 @@ fn lint_diagnostics_full_lifecycle() {
     );
     assert!(fix_all.get("diagnostics").is_none());
 
-    // The `blood lint --fix` run restored the file on disk.
+    // The fixer ran on its snapshot, leaving the original file untouched.
     assert_eq!(
         fs::read_to_string(project.path("src/main.blood")).unwrap(),
         v3
     );
     let fix_lines: Vec<String> = log_lines(&project, "args: lint --json --fix");
     assert_eq!(fix_lines.len(), 1, "{}", project.log_text());
-    assert_eq!(
-        fix_lines[0],
-        format!(
-            "args: lint --json --fix {}",
-            project
-                .path("src/main.blood")
-                .canonicalize()
-                .unwrap()
-                .display()
-        )
-    );
+    assert!(fix_lines[0].contains("blood-lsp-fix-"));
+    assert!(fix_lines[0].ends_with("/src/main.blood"));
+    assert!(!fix_lines[0].contains(&project.path("src/main.blood").display().to_string()));
 
     // Second request for the same generation is served from the cache.
     let ca2 = c.request("textDocument/codeAction", ctx.clone());
@@ -1954,7 +1946,7 @@ fn real_blood_lint_fix_round_trip() {
     assert_eq!(
         fs::read_to_string(&file).unwrap(),
         source,
-        "fix must restore original bytes"
+        "fix must leave original bytes untouched"
     );
     c.shutdown_and_exit();
 }
@@ -1975,5 +1967,202 @@ fn missing_blood_shows_install_guidance_after_initialize() {
     assert!(message.contains("https://github.com/anomalyco/blood#get-started"));
     assert!(message.contains("bloodPath"));
     assert!(message.contains("PATH"));
+    c.shutdown_and_exit();
+}
+
+#[test]
+fn slow_fixes_do_not_block_requests_or_overwrite_saves() {
+    for scenario in ["cancel", "save", "reopen", "timeout", "shutdown"] {
+        let project = TempProject::new(scenario);
+        let text = "pub fn f() {\n    xs.get_cloned(0)\n}\n";
+        let file = project.write("src/main.blood", text);
+        let uri = project.uri("src/main.blood");
+        let gate = project.path("release-fix");
+        let log = project.log_env();
+        let mut c = Client::with_fake(
+            &[],
+            &[
+                ("FAKE_BLOOD_LOG", &log),
+                ("FAKE_BLOOD_FIX_GATE", gate.to_str().unwrap()),
+            ],
+        );
+        c.initialize(
+            &project.root_uri(),
+            json!({"lint": {"timeoutMs": if scenario == "timeout" { 500 } else { 10000 }}}),
+        );
+        c.did_open(&uri, 1, text);
+        c.wait_diagnostics(&uri, |d| codes(d).contains(&"needless_get_cloned".into()));
+        let params = json!({"textDocument": {"uri": uri}, "range": {
+            "start": {"line": 1, "character": 5}, "end": {"line": 1, "character": 5}
+        }, "context": {"diagnostics": [], "only": ["source.fixAll"]}});
+        let fix_id = c.start_request("textDocument/codeAction", params.clone());
+        project.wait_log("fix started");
+        let completion = c.request(
+            "textDocument/completion",
+            json!({
+                "textDocument": {"uri": uri}, "position": {"line": 1, "character": 6}
+            }),
+        );
+        assert!(completion["result"]["items"].is_array());
+        assert!(
+            !c.backlog.iter().any(|m| m.get("id") == Some(&fix_id)),
+            "completion must respond while the fixer is still blocked"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        match scenario {
+            "cancel" => {
+                c.notify("$/cancelRequest", json!({"id": fix_id}));
+                assert_eq!(c.response(&fix_id)["error"]["code"], -32800);
+                assert!(!gate.exists());
+                fs::write(&gate, "release").unwrap();
+                assert!(!c.request("textDocument/codeAction", params)["result"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty());
+            }
+            "save" => {
+                let saved = "pub fn f() {\n    // saved while fixer was running\n}\n";
+                fs::write(&file, saved).unwrap();
+                c.did_change(&uri, 2, saved);
+                c.did_save(&uri);
+                fs::write(&gate, "release").unwrap();
+                assert_eq!(c.response(&fix_id)["error"]["code"], -32801);
+                assert_eq!(fs::read_to_string(&file).unwrap(), saved);
+            }
+            "reopen" => {
+                c.notify(
+                    "textDocument/didClose",
+                    json!({"textDocument": {"uri": uri}}),
+                );
+                c.did_open(&uri, 1, text);
+                fs::write(&gate, "release").unwrap();
+                assert_eq!(c.response(&fix_id)["error"]["code"], -32801);
+            }
+            "timeout" => {
+                let response = c.response(&fix_id);
+                assert_eq!(response["result"], json!([]));
+                assert!(!gate.exists());
+                assert_eq!(fs::read_to_string(&file).unwrap(), text);
+                fs::write(&gate, "release").unwrap();
+                assert!(!c.request("textDocument/codeAction", params)["result"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty());
+            }
+            "shutdown" => {
+                let start = Instant::now();
+                c.shutdown_and_exit();
+                assert!(start.elapsed() < Duration::from_secs(3));
+                assert_eq!(fs::read_to_string(&file).unwrap(), text);
+                continue;
+            }
+            _ => unreachable!(),
+        }
+        c.shutdown_and_exit();
+    }
+}
+
+#[test]
+fn typed_member_completion_uses_current_buffer_and_utf16_ranges() {
+    let project = TempProject::new("members");
+    let uri = project.uri("src/main.blood");
+    let mut c = Client::spawn(&["--no-child"], &[]);
+    c.initialize(&project.root_uri(), json!({"lint": {"enable": false}}));
+    let source = "pub struct Point {\n pub x: i64\n pub y: i64\n}\npub fn f(p: Point) {\n consume(\"😀\", p.x)\n}\n";
+    c.did_open(&uri, 1, source);
+    let params = json!({"textDocument": {"uri": uri}, "position": {"line": 5, "character": 18}});
+    let reply = c.request("textDocument/completion", params.clone());
+    let items = reply["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{reply}");
+    assert_eq!(items[0]["label"], "x");
+    assert_eq!(items[0]["detail"], "Point.x: i64");
+    assert_eq!(
+        items[0]["textEdit"]["range"],
+        json!({"start": {"line": 5, "character": 17}, "end": {"line": 5, "character": 18}})
+    );
+    c.did_change(&uri, 2, &source.replace("p: Point", "p: Unknown"));
+    assert_eq!(
+        c.request("textDocument/completion", params)["result"]["items"],
+        json!([])
+    );
+    c.shutdown_and_exit();
+}
+
+#[test]
+fn fix_queue_is_bounded_and_versioned_edits_are_negotiated() {
+    let project = TempProject::new("fixqueue");
+    let text = "pub fn f() {\n    xs.get_cloned(0)\n}\n";
+    project.write("src/main.blood", text);
+    let uri = project.uri("src/main.blood");
+    let gate = project.path("release-fix");
+    let log = project.log_env();
+    let mut c = Client::with_fake(
+        &[],
+        &[
+            ("FAKE_BLOOD_LOG", &log),
+            ("FAKE_BLOOD_FIX_GATE", gate.to_str().unwrap()),
+        ],
+    );
+    c.request(
+        "initialize",
+        json!({
+            "rootUri": project.root_uri(),
+            "capabilities": {"workspace": {"workspaceEdit": {"documentChanges": true}}}
+        }),
+    );
+    c.notify("initialized", json!({}));
+    c.did_open(&uri, 7, text);
+    c.wait_diagnostics(&uri, |d| codes(d).contains(&"needless_get_cloned".into()));
+    let params = json!({"textDocument": {"uri": uri}, "context": {"only": ["source.fixAll"]}});
+    let first = c.start_request("textDocument/codeAction", params.clone());
+    project.wait_log("fix started");
+    let ids: Vec<Value> = (0..20)
+        .map(|_| c.start_request("textDocument/codeAction", params.clone()))
+        .collect();
+    // The active worker is blocked at the gate: exactly 16 requests can queue.
+    for id in &ids[16..] {
+        assert_eq!(c.response(id)["error"]["code"], -32802);
+    }
+    fs::write(&gate, "release").unwrap();
+    for id in std::iter::once(&first).chain(ids[..16].iter()) {
+        let response = c.response(id);
+        let edit = &response["result"][0]["edit"];
+        assert!(edit.get("changes").is_none(), "{response}");
+        assert_eq!(
+            edit["documentChanges"][0]["textDocument"],
+            json!({"uri": uri, "version": 7})
+        );
+        assert_eq!(edit["documentChanges"][0]["edits"][0]["newText"], "view");
+    }
+    assert_eq!(log_lines(&project, "args: lint --json --fix").len(), 1);
+    c.shutdown_and_exit();
+}
+
+#[test]
+fn timed_out_lint_releases_worker_for_next_document() {
+    let project = TempProject::new("linttimeout");
+    let text = "pub fn f() { xs.get_cloned(0) }\n";
+    project.write("src/a.blood", text);
+    project.write("src/b.blood", text);
+    let a = project.uri("src/a.blood");
+    let b = project.uri("src/b.blood");
+    let log = project.log_env();
+    let mut c = Client::with_fake(
+        &[],
+        &[
+            ("FAKE_BLOOD_LOG", &log),
+            ("FAKE_BLOOD_LINT_DELAY_MS", "30000"),
+        ],
+    );
+    c.initialize(&project.root_uri(), json!({"lint": {"timeoutMs": 100}}));
+    c.did_open(&a, 1, text);
+    project.wait_log("args: lint --json");
+    c.did_open(&b, 1, text);
+    // Seeing b's invocation proves a's 30-second command was stopped.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while log_lines(&project, "args: lint --json").len() < 2 {
+        assert!(Instant::now() < deadline, "lint worker remained stuck");
+        thread::sleep(Duration::from_millis(10));
+    }
     c.shutdown_and_exit();
 }

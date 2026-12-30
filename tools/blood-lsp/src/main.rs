@@ -9,6 +9,8 @@ mod features;
 mod formatter;
 mod lexer;
 mod lint;
+mod member_completion;
+mod process;
 mod rpc;
 mod server;
 mod text;

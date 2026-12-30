@@ -8,7 +8,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -64,7 +64,7 @@ pub fn our_capabilities() -> Value {
         "documentFormattingProvider": true,
         "documentRangeFormattingProvider": true,
         "codeActionProvider": { "codeActionKinds": ["quickfix", "source.fixAll"] },
-        "completionProvider": { "triggerCharacters": ["@"] },
+        "completionProvider": { "triggerCharacters": ["@", "."] },
         "documentHighlightProvider": true,
     })
 }
@@ -228,6 +228,14 @@ struct LintJob {
     delay_ms: u64,
 }
 
+struct CodeActionJob {
+    id: Value,
+    params: Value,
+    uri: String,
+    gen: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
 pub struct Inner {
     opts: ServerOptions,
     out: Mutex<Box<dyn Write + Send>>,
@@ -245,6 +253,10 @@ pub struct Inner {
     startup_warning: Mutex<Option<String>>,
     shutdown_requested: AtomicBool,
     lint_tx: Sender<LintJob>,
+    action_tx: SyncSender<CodeActionJob>,
+    actions: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    next_doc_gen: AtomicU64,
+    versioned_edits: AtomicBool,
 }
 
 impl Inner {
@@ -517,6 +529,13 @@ impl Inner {
 
     fn on_initialize(self: &Arc<Self>, msg: &Value, id: &Value) {
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        self.versioned_edits.store(
+            params
+                .pointer("/capabilities/workspace/workspaceEdit/documentChanges")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            Ordering::Relaxed,
+        );
         let cfg = Config::from_init_options(params.get("initializationOptions"));
         *self.config.lock().unwrap() = cfg;
         let root = params
@@ -645,8 +664,7 @@ impl Inner {
         };
         let gen = {
             let mut docs = self.docs.lock().unwrap();
-            let prev = docs.get(&uri).map(|d| d.gen).unwrap_or(0);
-            let gen = prev + 1;
+            let gen = self.next_doc_gen.fetch_add(1, Ordering::Relaxed) + 1;
             docs.insert(
                 uri.clone(),
                 Document {
@@ -690,7 +708,7 @@ impl Inner {
                 if doc.text != text {
                     doc.text = text;
                     doc.version = version;
-                    doc.gen += 1;
+                    doc.gen = self.next_doc_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     doc.dirty = true;
                     doc.fix_cache = None;
                     cleared_lint = !doc.lint_findings.is_empty();
@@ -725,7 +743,7 @@ impl Inner {
                 if let Some(doc) = self.docs.lock().unwrap().get_mut(&uri) {
                     if doc.dirty {
                         doc.dirty = false;
-                        doc.gen += 1;
+                        doc.gen = self.next_doc_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     }
                     gen_opt = Some(doc.gen);
                 }
@@ -745,7 +763,7 @@ impl Inner {
             let mut docs = self.docs.lock().unwrap();
             match docs.get_mut(&uri) {
                 Some(doc) => {
-                    doc.gen += 1;
+                    doc.gen = self.next_doc_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     doc.dirty = false;
                     doc.fix_cache = None;
                     if let Some(text) = params.get("text").and_then(Value::as_str) {
@@ -901,7 +919,7 @@ impl Inner {
 
     /// Returns cached fix edits for the document version, running
     /// `blood lint --fix` when needed. `None` means no edits (or not possible).
-    fn fix_edits_for(&self, uri: &str) -> Option<Vec<TextEdit>> {
+    fn fix_edits_for(&self, uri: &str, cancelled: &AtomicBool) -> Option<Vec<TextEdit>> {
         let (text, gen, path, cache, dirty) = {
             let docs = self.docs.lock().unwrap();
             let doc = docs.get(uri)?;
@@ -924,7 +942,9 @@ impl Inner {
             match lint::find_project_root(path) {
                 Some(root) => {
                     let blood = self.resolve_blood();
-                    lint::run_lint_fix(&blood, &root, path, &text)
+                    let timeout =
+                        Duration::from_millis(self.config.lock().unwrap().lint.timeout_ms);
+                    lint::run_lint_fix(&blood, &root, path, &text, timeout, cancelled)
                 }
                 None => None,
             }
@@ -934,7 +954,7 @@ impl Inner {
         {
             let mut docs = self.docs.lock().unwrap();
             if let Some(doc) = docs.get_mut(uri) {
-                if doc.gen == gen {
+                if doc.gen == gen && computed.is_some() && !cancelled.load(Ordering::Relaxed) {
                     doc.fix_cache = Some((gen, computed.clone()));
                 }
             }
@@ -942,7 +962,7 @@ impl Inner {
         computed
     }
 
-    fn code_action(&self, params: &Value) -> Value {
+    fn code_action(&self, params: &Value, cancelled: &AtomicBool) -> Value {
         let Some(uri) = uri_of(params) else {
             return json!([]);
         };
@@ -973,12 +993,12 @@ impl Inner {
             })
             .unwrap_or_default();
 
-        let (findings, text) = {
+        let (findings, text, version) = {
             let docs = self.docs.lock().unwrap();
             let Some(doc) = docs.get(uri) else {
                 return json!([]);
             };
-            (doc.lint_findings.clone(), doc.text.clone())
+            (doc.lint_findings.clone(), doc.text.clone(), doc.version)
         };
         if !findings.iter().any(|f| f.fixable) {
             return json!([]);
@@ -1000,8 +1020,8 @@ impl Inner {
                 return json!([]);
             }
         }
-        let edits = self.fix_edits_for(uri);
-        let actions = features::code_actions(
+        let edits = self.fix_edits_for(uri, cancelled);
+        let mut actions = features::code_actions(
             uri,
             &findings,
             range,
@@ -1009,12 +1029,29 @@ impl Inner {
             only.as_deref(),
             edits.as_deref(),
         );
+        if self.versioned_edits.load(Ordering::Relaxed) {
+            for action in &mut actions {
+                if let Some(edits) = action
+                    .pointer("/edit/changes")
+                    .and_then(|v| v.get(uri))
+                    .cloned()
+                {
+                    action["edit"] = json!({"documentChanges": [{
+                        "textDocument": {"uri": uri, "version": version}, "edits": edits
+                    }]});
+                }
+            }
+        }
         json!(actions)
     }
 
     // ----- shutdown --------------------------------------------------------
 
     fn shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::Relaxed);
+        for cancelled in self.actions.lock().unwrap().values() {
+            cancelled.store(true, Ordering::Relaxed);
+        }
         if let Some(mut c) = self.child.lock().unwrap().take() {
             c.close();
         }
@@ -1067,7 +1104,8 @@ fn run_lint_job(inner: &Arc<Inner>, job: &LintJob) {
         _ => return,
     }
     let blood = inner.resolve_blood();
-    let findings = match lint::run_lint(&blood, &root, &path) {
+    let timeout = Duration::from_millis(inner.config.lock().unwrap().lint.timeout_ms);
+    let findings = match lint::run_lint(&blood, &root, &path, timeout, &inner.shutdown_requested) {
         Ok(f) => f,
         Err(_) => return,
     };
@@ -1082,21 +1120,28 @@ fn run_lint_job(inner: &Arc<Inner>, job: &LintJob) {
 fn lint_loop(inner: Arc<Inner>, rx: Receiver<LintJob>) {
     let mut pending: Vec<LintJob> = Vec::new();
     loop {
-        let first = match rx.recv() {
+        if inner.shutdown_requested.load(Ordering::Relaxed) {
+            return;
+        }
+        let first = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(j) => j,
-            Err(_) => return,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
         };
         let wait = Duration::from_millis(first.delay_ms);
         pending.push(first);
         let deadline = Instant::now() + wait;
         loop {
+            if inner.shutdown_requested.load(Ordering::Relaxed) {
+                return;
+            }
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            match rx.recv_timeout(deadline - now) {
+            match rx.recv_timeout((deadline - now).min(Duration::from_millis(100))) {
                 Ok(j) => pending.push(j),
-                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
@@ -1117,6 +1162,42 @@ fn lint_loop(inner: Arc<Inner>, rx: Receiver<LintJob>) {
     }
 }
 
+fn code_action_loop(inner: Arc<Inner>, rx: Receiver<CodeActionJob>) {
+    while !inner.shutdown_requested.load(Ordering::Relaxed) {
+        let job = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let current = || inner.docs.lock().unwrap().get(&job.uri).map(|d| d.gen) == Some(job.gen);
+        let result = if current() && !job.cancelled.load(Ordering::Relaxed) {
+            inner.code_action(&job.params, &job.cancelled)
+        } else {
+            json!([])
+        };
+        let key = id_key(&job.id);
+        let mut actions = inner.actions.lock().unwrap();
+        // A reused id belongs to its new request, never to this old response.
+        if actions
+            .get(&key)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &job.cancelled))
+        {
+            actions.remove(&key);
+            if job.cancelled.load(Ordering::Relaxed) {
+                inner.send_error(&job.id, -32800, "Request cancelled");
+            } else if !current() {
+                inner.send_error(
+                    &job.id,
+                    -32801,
+                    "Document changed during code action computation",
+                );
+            } else {
+                inner.send_response(&job.id, result);
+            }
+        }
+    }
+}
+
 fn handle_client_message(inner: &Arc<Inner>, msg: Value) {
     let id = msg.get("id").cloned();
     let method = msg
@@ -1128,6 +1209,9 @@ fn handle_client_message(inner: &Arc<Inner>, msg: Value) {
             "initialize" => inner.on_initialize(&msg, &id),
             "shutdown" => {
                 inner.shutdown_requested.store(true, Ordering::SeqCst);
+                for cancelled in inner.actions.lock().unwrap().values() {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
                 if inner.child_alive.load(Ordering::SeqCst) {
                     inner.forward_request(&msg, &id, PendingKind::Forwarded);
                 } else {
@@ -1143,8 +1227,40 @@ fn handle_client_message(inner: &Arc<Inner>, msg: Value) {
                 inner.send_response(&id, r);
             }
             "textDocument/codeAction" => {
-                let r = inner.code_action(msg.get("params").unwrap_or(&Value::Null));
-                inner.send_response(&id, r);
+                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                let uri = uri_of(&params).unwrap_or("").to_string();
+                let gen = inner
+                    .docs
+                    .lock()
+                    .unwrap()
+                    .get(&uri)
+                    .map(|d| d.gen)
+                    .unwrap_or(0);
+                if gen == 0 {
+                    inner.send_response(&id, json!([]));
+                    return;
+                }
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let key = id_key(&id);
+                if let Some(old) = inner
+                    .actions
+                    .lock()
+                    .unwrap()
+                    .insert(key.clone(), cancelled.clone())
+                {
+                    old.store(true, Ordering::Relaxed);
+                }
+                let job = CodeActionJob {
+                    id: id.clone(),
+                    params,
+                    uri,
+                    gen,
+                    cancelled,
+                };
+                if inner.action_tx.try_send(job).is_err() {
+                    inner.actions.lock().unwrap().remove(&key);
+                    inner.send_error(&id, -32802, "Code action queue is full; retry the request");
+                }
             }
             "textDocument/completion" => {
                 let r = inner.completion(msg.get("params").unwrap_or(&Value::Null));
@@ -1165,7 +1281,14 @@ fn handle_client_message(inner: &Arc<Inner>, msg: Value) {
         (Some(method), None) => match method.as_str() {
             "exit" => {
                 inner.shutdown();
-                std::process::exit(0);
+            }
+            "$/cancelRequest" => {
+                if let Some(id) = msg.pointer("/params/id") {
+                    if let Some(cancelled) = inner.actions.lock().unwrap().get(&id_key(id)) {
+                        cancelled.store(true, Ordering::Relaxed);
+                    }
+                }
+                inner.forward_raw(&msg);
             }
             "initialized" => {
                 inner.forward_raw(&msg);
@@ -1200,6 +1323,7 @@ fn handle_client_message(inner: &Arc<Inner>, msg: Value) {
 /// Runs the server on stdin/stdout until the client closes the stream.
 pub fn run(opts: ServerOptions) {
     let (tx, rx) = mpsc::channel::<LintJob>();
+    let (action_tx, action_rx) = mpsc::sync_channel(16);
     let inner = Arc::new(Inner {
         opts,
         out: Mutex::new(Box::new(io::stdout())),
@@ -1217,22 +1341,40 @@ pub fn run(opts: ServerOptions) {
         startup_warning: Mutex::new(None),
         shutdown_requested: AtomicBool::new(false),
         lint_tx: tx,
+        action_tx,
+        actions: Mutex::new(HashMap::new()),
+        next_doc_gen: AtomicU64::new(0),
+        versioned_edits: AtomicBool::new(false),
     });
     let lint_inner = inner.clone();
-    let _ = thread::Builder::new()
+    let lint_worker = thread::Builder::new()
         .name("blood-lsp-lint".into())
-        .spawn(move || lint_loop(lint_inner, rx));
+        .spawn(move || lint_loop(lint_inner, rx))
+        .expect("start lint worker");
+    let action_inner = inner.clone();
+    let action_worker = thread::Builder::new()
+        .name("blood-lsp-actions".into())
+        .spawn(move || code_action_loop(action_inner, action_rx))
+        .expect("start code action worker");
 
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     loop {
         match rpc::read_message(&mut reader) {
-            Ok(Some(msg)) => handle_client_message(&inner, msg),
+            Ok(Some(msg)) => {
+                let exit = msg.get("method").and_then(Value::as_str) == Some("exit");
+                handle_client_message(&inner, msg);
+                if exit {
+                    break;
+                }
+            }
             Ok(None) => break,
             Err(_) => break,
         }
     }
     inner.shutdown();
+    let _ = action_worker.join();
+    let _ = lint_worker.join();
 }
 
 #[cfg(test)]
@@ -1263,7 +1405,7 @@ mod tests {
         );
         assert_eq!(
             caps["completionProvider"]["triggerCharacters"],
-            json!(["@"])
+            json!(["@", "."])
         );
     }
 
@@ -1290,7 +1432,10 @@ mod tests {
         assert_eq!(c["workspaceSymbolProvider"], true);
         assert_eq!(c["foldingRangeProvider"], true);
         assert_eq!(c["documentFormattingProvider"], true);
-        assert_eq!(c["completionProvider"]["triggerCharacters"], json!(["@"]));
+        assert_eq!(
+            c["completionProvider"]["triggerCharacters"],
+            json!(["@", "."])
+        );
         // Child diagnostics capability untouched.
         assert!(c.get("textDocumentSync").is_some());
     }

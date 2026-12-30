@@ -1,3 +1,5 @@
+<img src="icons/blood.svg" alt="Blood" width="40" height="40" />
+
 # Blood for Zed
 
 A Zed extension with Blood syntax highlighting and a companion `blood-lsp` server.
@@ -21,9 +23,26 @@ Add `~/.local/bin` to PATH, or configure `lsp.blood-lsp.binary.path` with the ab
 
 ## File icon
 
-![Blood icon](icons/blood.svg)
-
 This extension includes **Blood Icons Dark** and **Blood Icons Light**, mapping `.blood` files to the official Blood droplet icon. After installing/rebuilding the extension, run `icon theme selector: toggle` in Zed's command palette and select the desired variant. Icon themes are selected separately from color themes and apply across the editor; this is not an override of your currently selected third-party icon theme.
+
+The **Select a Language** picker uses the same suffix-to-icon mapping (`blood`) and requires `file_finder.file_icons` to be enabled. Add these keys to your **user settings** to show the icon in the picker, file tree and tabs:
+
+```json
+{
+  "icon_theme": {
+    "mode": "system",
+    "dark": "Blood Icons Dark",
+    "light": "Blood Icons Light"
+  },
+  "file_finder": {"file_icons": true},
+  "project_panel": {"file_icons": true},
+  "tabs": {"file_icons": true}
+}
+```
+
+Selecting an unrelated icon theme, such as Material Icon Theme, uses that theme's mappings instead. The Blood language extension cannot inject its mapping into another active theme; keeping that theme requires adding Blood support to the theme itself.
+
+**Zed (Default)** does not include this extension's Blood mapping. The bundled Blood themes add only the Blood icon: Zed inherits its default file associations and falls back to default icons for the remaining types and folders. Select a Blood theme for the default icon set plus Blood support.
 
 The SVG is copied unchanged from [Blood v0.0.26](https://github.com/anomalyco/blood/blob/v0.0.26/site/public/favicon.svg), with its MIT attribution in [icons/LICENSE](icons/LICENSE). See [Zed's icon theme documentation](https://zed.dev/docs/extensions/icon-themes) for the theme format.
 
@@ -142,7 +161,7 @@ if values.get_view(0) is .Some(value) {
       "initialization_options": {
         "bloodPath": "/absolute/path/to/blood",
         "formatter": {"indentWidth": 4, "useTabs": false, "maxBlankLines": 1},
-        "lint": {"enable": true, "runOnChange": false, "debounceMs": 300},
+        "lint": {"enable": true, "runOnChange": false, "debounceMs": 300, "timeoutMs": 10000},
         "completion": {"enable": true},
         "documentHighlight": {"enable": true}
       }
@@ -151,7 +170,7 @@ if values.get_view(0) is .Some(value) {
 }
 ```
 
-Binary arguments and environment overrides are supported. Explicit `initialization_options` take precedence over `settings`; `settings` are also forwarded as workspace configuration. Restart the language server after changing initialization options.
+Binary arguments and environment overrides are supported. Explicit `initialization_options` take precedence over `settings`; `settings` are also forwarded as workspace configuration. Restart the language server after changing initialization options. `lint.timeoutMs` limits each lint/fix operation (default 10 seconds, clamped to 100–120,000 ms); timed-out commands are terminated and reaped.
 
 ## Other editors
 
@@ -224,11 +243,12 @@ For the Zed registry, publish this repository, verify a development install, and
 
 ## Limitations
 
-- Completion is identifier-based, with keywords and snippets, not type-aware member completion. Rename, references and semantic tokens are not implemented by this companion.
+- Completion includes keywords, identifiers and public fields of same-file structs when the receiver has an explicit, simple type annotation (`p: Point`). Field suggestions respect basic block scopes and untyped shadowing. Inferred types, cross-file types, methods, generics and pattern/closure bindings need compiler-backed completion and are not implemented. Rename, references and semantic tokens are also not implemented by this companion.
 - Formatting is line-oriented and does not reflow code. Multiline literal content is preserved.
 - Lint reads disk content and runs only when it matches the buffer. `runOnChange` only re-lints once the buffer matches disk.
-- Quick fixes temporarily run Blood's fixer on the real file and restore its bytes; they are offered only for clean buffers.
-- Uncached quick fixes wait for the external fixer on the request thread; a slow fixer can delay other requests. Lint subprocesses currently have no timeout.
+- Quick fixes run on a single background worker with at most 16 queued requests. Cancellation, timeout and document generation checks prevent cancelled or stale results from being returned; clients supporting versioned workspace edits receive the source document version.
+- Fixes run in disposable source snapshots, never on the original file. Snapshots copy `.blood`, `.json` and `.lock` files, skip build/cache directories, and are limited to 10,000 entries / 64 MiB. Linked source trees and projects depending on files outside the copied package may not produce fixes. Only clean buffers are eligible.
+- External command output is limited to 16 MiB per stream. On Unix, timeout/cancellation also terminates the command's process group; on Windows, it terminates the direct child.
 - Blood must be installed separately. Automatic companion downloads are not implemented; full Zed UI verification is pending.
 
 MIT licensed. Upstream language query attribution is retained in `languages/blood/LICENSE`.

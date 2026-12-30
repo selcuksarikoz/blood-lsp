@@ -53,6 +53,8 @@ pub struct LintConfig {
     pub run_on_change: bool,
     #[serde(alias = "debounce_ms")]
     pub debounce_ms: u64,
+    #[serde(alias = "timeout_ms")]
+    pub timeout_ms: u64,
 }
 
 impl Default for LintConfig {
@@ -61,6 +63,7 @@ impl Default for LintConfig {
             enable: true,
             run_on_change: false,
             debounce_ms: 300,
+            timeout_ms: 10_000,
         }
     }
 }
@@ -139,6 +142,9 @@ impl Config {
             if let Some(v) = num(l.get("debounceMs").or_else(|| l.get("debounce_ms"))) {
                 cfg.lint.debounce_ms = (v as u64).min(10_000);
             }
+            if let Some(v) = num(l.get("timeoutMs").or_else(|| l.get("timeout_ms"))) {
+                cfg.lint.timeout_ms = (v as u64).clamp(100, 120_000);
+            }
         }
         if let Some(c) = value.get("completion").and_then(Value::as_object) {
             if let Some(v) = c.get("enable").and_then(Value::as_bool) {
@@ -186,6 +192,7 @@ mod tests {
         assert!(d.lint.enable);
         assert!(!d.lint.run_on_change);
         assert_eq!(d.lint.debounce_ms, 300);
+        assert_eq!(d.lint.timeout_ms, 10_000);
         assert!(d.completion.enable);
         assert!(d.document_highlight.enable);
     }
@@ -234,6 +241,20 @@ mod tests {
 
     #[test]
     fn clamps_extreme_values() {
+        for (value, expected) in [(0, 100), (500, 500), (999999, 120000)] {
+            assert_eq!(
+                Config::from_init_options(Some(&json!({"lint": {"timeoutMs": value}})))
+                    .lint
+                    .timeout_ms,
+                expected
+            );
+        }
+        assert_eq!(
+            Config::from_init_options(Some(&json!({"lint": {"timeout_ms": 700}})))
+                .lint
+                .timeout_ms,
+            700
+        );
         let v = json!({"formatter": {"indentWidth": 0, "maxBlankLines": 99}, "lint": {"debounceMs": 999999}});
         let c = Config::from_init_options(Some(&v));
         assert_eq!(c.formatter.indent_width, 1);

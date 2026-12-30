@@ -203,7 +203,7 @@ fn position_of(text: &str, idx: &LineIndex, offset: usize) -> Value {
 
 /// Local, syntax-aware completion: attributes after `@`, plus keywords,
 /// primitive types and identifiers from the current document. Member
-/// completion after `.` is intentionally not offered (no semantic model here).
+/// completion after `.` uses only explicit, same-file struct type annotations.
 pub fn completion(text: &str, offset: usize, enabled: bool) -> Value {
     let empty = json!({"isIncomplete": false, "items": []});
     if !enabled {
@@ -251,8 +251,8 @@ pub fn completion(text: &str, offset: usize, enabled: bool) -> Value {
     }
 
     if before == b'.' {
-        // Member access: nothing sensible without semantic analysis.
-        return empty;
+        return json!({"isIncomplete": false, "items":
+            crate::member_completion::complete(&tokens, prefix_start, prefix, &edit_range)});
     }
 
     // Collect document identifiers with their use sites.

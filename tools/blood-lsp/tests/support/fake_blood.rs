@@ -242,6 +242,14 @@ fn lint(args: &[String]) -> ExitCode {
         eprintln!("fake-blood: lint needs a file");
         return ExitCode::from(2);
     };
+    if fix {
+        log("fix started");
+        if let Ok(gate) = env::var("FAKE_BLOOD_FIX_GATE") {
+            while !std::path::Path::new(&gate).exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
     if let Ok(ms) = env::var("FAKE_BLOOD_LINT_DELAY_MS")
         .and_then(|v| v.parse::<u64>().map_err(|_| env::VarError::NotPresent))
     {

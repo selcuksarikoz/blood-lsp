@@ -3,7 +3,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -208,17 +210,23 @@ pub fn find_project_root(start: &Path) -> Option<PathBuf> {
 }
 
 /// Invokes `<blood> lint --json <file>` with `cwd = root`.
-pub fn run_lint(blood: &str, root: &Path, file: &Path) -> Result<Vec<LintFinding>, String> {
-    let out = Command::new(blood)
-        .arg("lint")
-        .arg("--json")
-        .arg(file.canonicalize().unwrap_or_else(|_| file.to_path_buf()))
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to run {blood}: {e}"))?;
+pub fn run_lint(
+    blood: &str,
+    root: &Path,
+    file: &Path,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<Vec<LintFinding>, String> {
+    let out = crate::process::output(
+        Command::new(blood)
+            .arg("lint")
+            .arg("--json")
+            .arg(file.canonicalize().unwrap_or_else(|_| file.to_path_buf()))
+            .current_dir(root),
+        Instant::now() + timeout,
+        cancelled,
+    )
+    .map_err(|e| format!("failed to run {blood}: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     if stdout.trim().is_empty() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -227,61 +235,100 @@ pub fn run_lint(blood: &str, root: &Path, file: &Path) -> Result<Vec<LintFinding
     Ok(parse_lint_json(&stdout)?.findings)
 }
 
-/// Restores the original file contents when dropped, even on early returns.
-struct RestoreGuard {
-    path: PathBuf,
-    original: Option<Vec<u8>>,
-}
-
-impl Drop for RestoreGuard {
-    fn drop(&mut self) {
-        if let Some(bytes) = self.original.take() {
-            let _ = fs::write(&self.path, bytes);
+/// Copy only source/configuration files; never follow links out of the snapshot.
+/// Limits also bound traversal work for accidentally selected large roots.
+fn copy_sources(
+    src: &Path,
+    dst: &Path,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    budget: &mut (usize, u64),
+) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return Err(std::io::Error::other("snapshot cancelled or timed out"));
+        }
+        let entry = entry?;
+        budget.0 += 1;
+        if budget.0 > 10000 {
+            return Err(std::io::Error::other("snapshot exceeds 10000 entries"));
+        }
+        let name = entry.file_name();
+        if matches!(
+            name.to_str(),
+            Some(".git" | "target" | ".blood" | "node_modules")
+        ) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        let relevant = matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("blood" | "json" | "lock")
+        );
+        if kind.is_symlink() {
+            // Linked source trees cannot be isolated without changing their meaning.
+            if relevant || path.is_dir() {
+                return Err(std::io::Error::other("linked source tree"));
+            }
+        } else if kind.is_dir() {
+            copy_sources(&path, &dst.join(name), deadline, cancelled, budget)?;
+        } else if kind.is_file() && relevant {
+            budget.1 += entry.metadata()?.len();
+            if budget.1 > 64 * 1024 * 1024 {
+                return Err(std::io::Error::other("snapshot exceeds 64 MiB"));
+            }
+            fs::copy(path, dst.join(name))?;
         }
     }
+    Ok(())
 }
 
-/// Runs `blood lint --fix --json` against `file`, restoring the file to its
-/// original bytes afterwards, and returns minimal edits that reproduce the fix
-/// on `original` (the in-memory document, which must equal the disk content).
+/// Run the fixer on an isolated source snapshot. The user's files are never
+/// written, including on timeout, cancellation, or a concurrent editor save.
 pub fn run_lint_fix(
     blood: &str,
     root: &Path,
     file: &Path,
     original: &str,
+    timeout: Duration,
+    cancelled: &AtomicBool,
 ) -> Option<Vec<TextEdit>> {
-    let original_bytes = fs::read(file).ok()?;
-    if original_bytes != original.as_bytes() {
-        // The buffer differs from disk: refuse to rewrite the user's file.
+    let deadline = Instant::now() + timeout;
+    if fs::read(file).ok()? != original.as_bytes() {
         return None;
     }
-    let guard = RestoreGuard {
-        path: file.to_path_buf(),
-        original: Some(original_bytes),
-    };
-    fs::write(file, original.as_bytes()).ok()?;
-    let out = Command::new(blood)
-        .arg("lint")
-        .arg("--json")
-        .arg("--fix")
-        .arg(file.canonicalize().unwrap_or_else(|_| file.to_path_buf()))
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let root = root.canonicalize().ok()?;
+    let file = file.canonicalize().ok()?;
+    let relative = file.strip_prefix(&root).ok()?;
+    let snapshot = tempfile::Builder::new()
+        .prefix("blood-lsp-fix-")
+        .tempdir()
         .ok()?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let written = serde_json::from_str::<Value>(stdout.trim())
-        .ok()
-        .and_then(|v| v.get("written").and_then(Value::as_bool))
-        .unwrap_or(false);
-    if !written {
+    copy_sources(&root, snapshot.path(), deadline, cancelled, &mut (0, 0)).ok()?;
+    let target = snapshot.path().join(relative);
+    // Freeze the exact buffer used to derive edit ranges.
+    fs::write(&target, original).ok()?;
+    let target = target.canonicalize().ok()?;
+    let out = crate::process::output(
+        Command::new(blood)
+            .arg("lint")
+            .arg("--json")
+            .arg("--fix")
+            .arg(&target)
+            .current_dir(snapshot.path()),
+        deadline,
+        cancelled,
+    )
+    .ok()?;
+    let report: Value = serde_json::from_slice(&out.stdout).ok()?;
+    if report.get("written").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let fixed = fs::read_to_string(file).ok()?;
-    drop(guard);
-    if fixed == original {
+    let fixed = fs::read_to_string(&target).ok()?;
+    // Edits based on an externally changed file are no longer applicable.
+    if fs::read(&file).ok()? != original.as_bytes() {
         return None;
     }
     let edits = compute_edits(original, &fixed);
@@ -885,7 +932,14 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let findings = run_lint(script.to_str().unwrap(), &pkg, &file).unwrap();
+        let findings = run_lint(
+            script.to_str().unwrap(),
+            &pkg,
+            &file,
+            Duration::from_secs(10),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(findings.len(), 2);
         assert_eq!(findings[0].rule, "needless_get_cloned");
         let _ = fs::remove_dir_all(&tmp);
@@ -893,7 +947,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn run_lint_fix_restores_file_and_returns_edits() {
+    fn run_lint_fix_leaves_original_untouched_and_returns_edits() {
         let tmp = std::env::temp_dir().join(format!("blood-lsp-lint-fix-{}", std::process::id()));
         let pkg = tmp.join("pkg");
         fs::create_dir_all(&pkg).unwrap();
@@ -913,12 +967,28 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let edits = run_lint_fix(script.to_str().unwrap(), &pkg, &file, original).expect("edits");
+        let edits = run_lint_fix(
+            script.to_str().unwrap(),
+            &pkg,
+            &file,
+            original,
+            Duration::from_secs(10),
+            &AtomicBool::new(false),
+        )
+        .expect("edits");
         assert_eq!(apply_edits(original, &edits), fixed);
-        // The on-disk file must be restored to the original content.
+        // The on-disk file must remain untouched.
         assert_eq!(fs::read_to_string(&file).unwrap(), original);
         // A buffer that differs from disk is refused.
-        assert!(run_lint_fix(script.to_str().unwrap(), &pkg, &file, "different\n").is_none());
+        assert!(run_lint_fix(
+            script.to_str().unwrap(),
+            &pkg,
+            &file,
+            "different\n",
+            Duration::from_secs(10),
+            &AtomicBool::new(false)
+        )
+        .is_none());
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -940,8 +1010,23 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        assert!(run_lint_fix(script.to_str().unwrap(), &pkg, &file, "fn f() {}\n").is_none());
-        assert!(run_lint("missing-binary-xyz", &pkg, &file).is_err());
+        assert!(run_lint_fix(
+            script.to_str().unwrap(),
+            &pkg,
+            &file,
+            "fn f() {}\n",
+            Duration::from_secs(10),
+            &AtomicBool::new(false)
+        )
+        .is_none());
+        assert!(run_lint(
+            "missing-binary-xyz",
+            &pkg,
+            &file,
+            Duration::from_secs(10),
+            &AtomicBool::new(false)
+        )
+        .is_err());
         let _ = fs::remove_dir_all(&tmp);
     }
 }
