@@ -229,7 +229,9 @@ mod tests {
     fn fields_follow_explicit_parameter_and_local_types() {
         assert_eq!(labels("pub fn f(p: Point) { p.| }"), ["x", "y"]);
         assert_eq!(
-            labels("pub fn f(p: Point) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { p.| }"),
+            labels(
+                "pub fn f(p: Point) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { p.| }"
+            ),
             ["x", "y"]
         );
         assert_eq!(

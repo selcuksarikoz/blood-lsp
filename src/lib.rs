@@ -1,7 +1,14 @@
+use std::fs;
+
 use serde_json::Value;
 use zed_extension_api::{self as zed, settings::LspSettings, LanguageServerId, Worktree};
 
-struct Blood;
+const GITHUB_REPO: &str = "selcuksarikoz/blood-lsp";
+const VERSION_DIR_PREFIX: &str = "blood-lsp-";
+
+struct Blood {
+    cached_binary_path: Option<String>,
+}
 
 fn initialization(settings: &LspSettings) -> Option<Value> {
     settings
@@ -10,9 +17,133 @@ fn initialization(settings: &LspSettings) -> Option<Value> {
         .or_else(|| settings.settings.clone())
 }
 
+fn asset_name_for_platform(os: zed::Os, arch: zed::Architecture) -> zed::Result<&'static str> {
+    match (os, arch) {
+        (zed::Os::Mac, zed::Architecture::Aarch64) => Ok("blood-lsp-aarch64-apple-darwin.tar.gz"),
+        (zed::Os::Mac, zed::Architecture::X8664) => Ok("blood-lsp-x86_64-apple-darwin.tar.gz"),
+        (zed::Os::Linux, zed::Architecture::X8664) => Ok("blood-lsp-x86_64-unknown-linux-musl.tar.gz"),
+        _ => Err(format!(
+            "no prebuilt blood-lsp archive for {os:?}/{arch:?}; install blood-lsp on PATH or set lsp.blood-lsp.binary.path"
+        )),
+    }
+}
+
+fn is_file(path: &str) -> bool {
+    fs::metadata(path).is_ok_and(|stat| stat.is_file())
+}
+
+fn find_cached_binary() -> Option<String> {
+    let entries = fs::read_dir(".").ok()?;
+    let mut versions: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if !name.starts_with(VERSION_DIR_PREFIX) {
+                return None;
+            }
+            let candidate = format!("{name}/blood-lsp");
+            if is_file(&candidate) {
+                Some(candidate)
+            } else {
+                None
+            }
+        })
+        .collect();
+    versions.sort();
+    versions.pop()
+}
+
+fn cleanup_old_versions(keep_dir: &str) {
+    let Ok(entries) = fs::read_dir(".") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with(VERSION_DIR_PREFIX) && name != keep_dir {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+impl Blood {
+    fn language_server_binary_path(
+        &mut self,
+        id: &LanguageServerId,
+        worktree: &Worktree,
+        explicit_path: Option<String>,
+    ) -> zed::Result<String> {
+        if let Some(path) = explicit_path {
+            return Ok(path);
+        }
+        if let Some(path) = worktree.which("blood-lsp") {
+            return Ok(path);
+        }
+        if let Some(path) = self.cached_binary_path.as_deref().filter(|p| is_file(p)) {
+            return Ok(path.to_string());
+        }
+
+        let (os, arch) = zed::current_platform();
+        let asset_name = asset_name_for_platform(os, arch)?;
+
+        zed::set_language_server_installation_status(
+            id,
+            &zed::LanguageServerInstallationStatus::CheckingForUpdate,
+        );
+        let release = match zed::latest_github_release(
+            GITHUB_REPO,
+            zed::GithubReleaseOptions {
+                require_assets: true,
+                pre_release: false,
+            },
+        ) {
+            Ok(release) => release,
+            Err(err) => {
+                if let Some(existing) = find_cached_binary() {
+                    self.cached_binary_path = Some(existing.clone());
+                    return Ok(existing);
+                }
+                return Err(format!(
+                    "failed to fetch latest blood-lsp release ({err}); install blood-lsp on PATH or set lsp.blood-lsp.binary.path"
+                ));
+            }
+        };
+
+        let asset = release
+            .assets
+            .iter()
+            .find(|asset| asset.name == asset_name)
+            .ok_or_else(|| format!("release {} has no asset `{asset_name}`", release.version))?;
+
+        let version_dir = format!("{VERSION_DIR_PREFIX}{}", release.version);
+        let binary_path = format!("{version_dir}/blood-lsp");
+
+        if !is_file(&binary_path) {
+            zed::set_language_server_installation_status(
+                id,
+                &zed::LanguageServerInstallationStatus::Downloading,
+            );
+            zed::download_file(
+                &asset.download_url,
+                &version_dir,
+                zed::DownloadedFileType::GzipTar,
+            )
+            .map_err(|e| format!("failed to download `{asset_name}`: {e}"))?;
+            zed::make_file_executable(&binary_path)?;
+            cleanup_old_versions(&version_dir);
+        }
+
+        self.cached_binary_path = Some(binary_path.clone());
+        Ok(binary_path)
+    }
+}
+
 impl zed::Extension for Blood {
     fn new() -> Self {
-        Self
+        Self {
+            cached_binary_path: None,
+        }
     }
 
     fn language_server_command(
@@ -26,10 +157,7 @@ impl zed::Extension for Blood {
             arguments: None,
             env: None,
         });
-        let command = binary
-            .path
-            .or_else(|| worktree.which("blood-lsp"))
-            .ok_or("Install blood-lsp on PATH or set lsp.blood-lsp.binary.path in Zed settings")?;
+        let command = self.language_server_binary_path(id, worktree, binary.path)?;
         Ok(zed::Command {
             command,
             args: binary.arguments.unwrap_or_else(|| vec!["--stdio".into()]),
@@ -63,6 +191,7 @@ zed::register_extension!(Blood);
 mod tests {
     use super::*;
     use serde_json::json;
+
     #[test]
     fn initialization_options_take_precedence() {
         let mut settings = LspSettings::default();
@@ -71,5 +200,22 @@ mod tests {
         assert_eq!(initialization(&settings), settings.settings);
         settings.initialization_options = Some(json!({"completion": {"enable": false}}));
         assert_eq!(initialization(&settings), settings.initialization_options);
+    }
+
+    #[test]
+    fn selects_expected_release_asset_per_platform() {
+        assert_eq!(
+            asset_name_for_platform(zed::Os::Mac, zed::Architecture::Aarch64).unwrap(),
+            "blood-lsp-aarch64-apple-darwin.tar.gz"
+        );
+        assert_eq!(
+            asset_name_for_platform(zed::Os::Mac, zed::Architecture::X8664).unwrap(),
+            "blood-lsp-x86_64-apple-darwin.tar.gz"
+        );
+        assert_eq!(
+            asset_name_for_platform(zed::Os::Linux, zed::Architecture::X8664).unwrap(),
+            "blood-lsp-x86_64-unknown-linux-musl.tar.gz"
+        );
+        assert!(asset_name_for_platform(zed::Os::Windows, zed::Architecture::X8664).is_err());
     }
 }

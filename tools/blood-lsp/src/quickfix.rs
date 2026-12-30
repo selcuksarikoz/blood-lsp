@@ -533,10 +533,10 @@ fn find_enclosing_fn(text: &str, tokens: &[Token], offset: usize) -> Option<FnHe
                         fails_text,
                     };
                     // Pick the innermost enclosing `fn` when nested.
-                    if best
-                        .as_ref()
-                        .is_none_or(|b| candidate.body_close_byte - candidate.body_open_byte <= b.body_close_byte - b.body_open_byte)
-                    {
+                    if best.as_ref().is_none_or(|b| {
+                        candidate.body_close_byte - candidate.body_open_byte
+                            <= b.body_close_byte - b.body_open_byte
+                    }) {
                         best = Some(candidate);
                     }
                 }
@@ -621,7 +621,8 @@ mod tests {
         );
         let fixed2 = apply_first(src_with_fails, &actions2, uri);
         assert!(
-            fixed2.starts_with("pub fn f() -> str needs { std.sys.Fs } fails { std.sys.IoError } {"),
+            fixed2
+                .starts_with("pub fn f() -> str needs { std.sys.Fs } fails { std.sys.IoError } {"),
             "{fixed2}"
         );
 
@@ -647,8 +648,7 @@ mod tests {
     #[test]
     fn adds_missing_fails_and_appends_to_existing_fails() {
         let uri = "file:///demo/src/services.blood";
-        let src =
-            "pub fn f() -> str needs { std.sys.Fs } {\n    std.sys.Fs.read_text(\"a\")?\n}\n";
+        let src = "pub fn f() -> str needs { std.sys.Fs } {\n    std.sys.Fs.read_text(\"a\")?\n}\n";
         let diag = json!({
             "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 30}},
             "code": "unhandled_failure",
@@ -670,7 +670,8 @@ mod tests {
             "{fixed}"
         );
 
-        let src2 = "pub fn f() -> str fails { std.Malformed } {\n    std.sys.Fs.read_text(\"a\")?\n}\n";
+        let src2 =
+            "pub fn f() -> str fails { std.Malformed } {\n    std.sys.Fs.read_text(\"a\")?\n}\n";
         let actions2 = quick_fixes(uri, src2, &[diag], &[], Range::new(1, 8, 8), &[], None);
         let fixed2 = apply_first(src2, &actions2, uri);
         assert!(
@@ -692,7 +693,10 @@ mod tests {
             "message": "rejected convention_mismatch: `bump` takes argument 1 by `mut`, but this argument is `view`"
         });
         let a1 = quick_fixes(uri, src1, &[diag1], &[], Range::new(1, 9, 9), &[], None);
-        assert_eq!(apply_first(src1, &a1, uri), "pub fn caller() {\n    bump(mut v)\n}\n");
+        assert_eq!(
+            apply_first(src1, &a1, uri),
+            "pub fn caller() {\n    bump(mut v)\n}\n"
+        );
 
         // `old_syntax` -> remove `mut `
         let src2 = "pub fn f() -> u64 {\n    let mut x: u64 = 1\n    x\n}\n";

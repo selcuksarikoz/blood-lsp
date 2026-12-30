@@ -266,16 +266,11 @@ pub fn completion_with_symbols(
             crate::member_completion::complete(&tokens, prefix_start, prefix, &edit_range);
         if dot_items.is_empty() {
             if let Some(sym_idx) = symbols {
-                if let Some(dotted) =
-                    crate::symbols::dotted_path_before_dot(&tokens, prefix_start)
+                if let Some(dotted) = crate::symbols::dotted_path_before_dot(&tokens, prefix_start)
                 {
                     let doc_ns = crate::symbols::document_namespace(&tokens);
-                    dot_items = sym_idx.complete_path(
-                        &dotted,
-                        prefix,
-                        doc_ns.as_deref(),
-                        &edit_range,
-                    );
+                    dot_items =
+                        sym_idx.complete_path(&dotted, prefix, doc_ns.as_deref(), &edit_range);
                 }
             }
         }

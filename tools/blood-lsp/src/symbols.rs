@@ -25,8 +25,19 @@ const MAX_HOVER_LIST_ITEMS: usize = 24;
 
 /// Prelude identifiers that resolve bare in Blood and map to `std.<Name>`.
 const PRELUDE_TYPES: &[&str] = &[
-    "Vec", "Option", "Result", "Map", "Set", "Ordering", "NotFound", "Malformed", "Overflow",
-    "Box", "Shared", "Channel", "Sink",
+    "Vec",
+    "Option",
+    "Result",
+    "Map",
+    "Set",
+    "Ordering",
+    "NotFound",
+    "Malformed",
+    "Overflow",
+    "Box",
+    "Shared",
+    "Channel",
+    "Sink",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,9 +247,7 @@ impl SymbolIndex {
     }
 
     pub fn has_children(&self, prefix: &str) -> bool {
-        self.children
-            .get(prefix)
-            .is_some_and(|set| !set.is_empty())
+        self.children.get(prefix).is_some_and(|set| !set.is_empty())
     }
 
     /// Resolves a dotted path (supporting bare prelude types like `Vec` -> `std.Vec`
@@ -385,12 +394,7 @@ impl SymbolIndex {
             };
 
             let exact_case = name.starts_with(item_prefix);
-            let sort_text = format!(
-                "{}_{}_{}",
-                if exact_case { 0 } else { 1 },
-                sort_group,
-                name
-            );
+            let sort_text = format!("{}_{}_{}", if exact_case { 0 } else { 1 }, sort_group, name);
             let mut item = json!({
                 "label": name,
                 "kind": kind,
@@ -404,7 +408,11 @@ impl SymbolIndex {
             entries.push((!exact_case, sort_group, name.clone(), item));
         }
 
-        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        entries.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
         entries
             .into_iter()
             .take(1000)
@@ -535,9 +543,16 @@ impl SymbolIndex {
         }
 
         // 2. Member of a std symbol (e.g. `std.sys.Fs.read_text`).
-        if let Some((detail, member)) = self.find_member(&resolved).map(|(d, m)| (d.clone(), m.clone())) {
+        if let Some((detail, member)) = self
+            .find_member(&resolved)
+            .map(|(d, m)| (d.clone(), m.clone()))
+        {
             if detail.name.starts_with("std.") || detail.file.starts_with("std/") {
-                return self.materialize_symbol_stub(&detail.file, &detail.name, Some(&member.name));
+                return self.materialize_symbol_stub(
+                    &detail.file,
+                    &detail.name,
+                    Some(&member.name),
+                );
             }
         }
 
@@ -1360,7 +1375,8 @@ mod tests {
     #[test]
     fn completes_std_namespaces_services_and_prelude_types() {
         let idx = sample_index();
-        let range = json!({"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 4}});
+        let range =
+            json!({"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 4}});
 
         let std_items = idx.complete_path("std", "", None, &range);
         let std_labels: Vec<&str> = std_items
@@ -1430,7 +1446,10 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("namespace std.sys"));
-        assert!(h_sys["contents"]["value"].as_str().unwrap().contains("`Fs`"));
+        assert!(h_sys["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("`Fs`"));
 
         let h_fs = idx
             .hover_for_segment(

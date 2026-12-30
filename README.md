@@ -237,7 +237,7 @@ This reports median and p95 stdio round-trip times for completion, highlights an
 
 `scripts/build-release.sh [target-triple] [output-directory]` builds the companion and produces `blood-lsp-<target>.tar.gz` plus a SHA-256 checksum. Install the Rust target first. Linux release builds use musl for static linking; macOS builds use system libraries. `scripts/install-local.sh [destination-directory]` builds and installs locally.
 
-CI checks both Rust crates and builds the extension for `wasm32-wasip2`. The release workflow builds Linux x86-64 and macOS ARM64/x86-64 archives on `v*` tags, then publishes a GitHub release. Hosted workflows have not yet been run. No release has been published by this local setup.
+CI checks both Rust crates and builds the extension for `wasm32-wasip2`. The release workflow builds Linux x86-64 and macOS ARM64/x86-64 archives on `v*` tags, then publishes a GitHub release. When `blood-lsp` is not configured via `binary.path` or found on `PATH`, the Zed extension downloads the matching release archive automatically and caches it per version.
 
 For the Zed registry, publish this repository, verify a development install, and submit it as an extension submodule to `zed-industries/extensions` following Zed's contributor guidelines. Repository creation alone does not register an extension.
 
@@ -250,6 +250,6 @@ For the Zed registry, publish this repository, verify a development install, and
 - Quick fixes run on a single background worker with at most 16 queued requests. Instant quick fixes work live on unsaved buffers for compiler diagnostics (`service_wiring` to add `needs { ... }`, `unhandled_failure` to add `fails { ... }`, `convention_mismatch` to pass `mut`/`move`, `old_syntax` to remove `let mut`) and `unused_local` lint warnings (prefix with `_`). `blood lint --fix` actions apply to saved, clean buffers. Cancellation, timeout and document generation checks prevent cancelled or stale results from being returned; clients supporting versioned workspace edits receive the source document version.
 - Fixes run in disposable source snapshots, never on the original file. Snapshots copy `.blood`, `.json` and `.lock` files, skip build/cache directories, and are limited to 10,000 entries / 64 MiB. Linked source trees and projects depending on files outside the copied package may not produce fixes. Only clean buffers are eligible.
 - External command output is limited to 16 MiB per stream. On Unix, timeout/cancellation also terminates the command's process group; on Windows, it terminates the direct child.
-- Blood must be installed separately. Automatic companion downloads are not implemented; full Zed UI verification is pending.
+- Blood must be installed separately (`blood` is discovered from `bloodPath`, `$BLOOD_BIN`, `PATH`, or default install locations such as `~/.blood/bin/blood`). Prebuilt `blood-lsp` downloads cover macOS ARM64/x86-64 and Linux x86-64; other platforms require building `blood-lsp` locally and placing it on `PATH` or configuring `lsp.blood-lsp.binary.path`.
 
 MIT licensed. Upstream language query attribution is retained in `languages/blood/LICENSE`.

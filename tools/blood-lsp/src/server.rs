@@ -396,9 +396,7 @@ impl Inner {
         self.on_child_exit();
         match kind {
             PendingKind::Init => self.finish_initialize_without_child(id),
-            PendingKind::Forwarded
-            | PendingKind::Hover { .. }
-            | PendingKind::Definition { .. } => {
+            PendingKind::Forwarded | PendingKind::Hover { .. } | PendingKind::Definition { .. } => {
                 let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
                 self.respond_without_child(id, method);
             }
@@ -1098,12 +1096,7 @@ impl Inner {
             return;
         }
         if self.opts.spawn_child {
-            let text = self
-                .docs
-                .lock()
-                .unwrap()
-                .get(uri)
-                .map(|d| d.text.clone());
+            let text = self.docs.lock().unwrap().get(uri).map(|d| d.text.clone());
             if let Some(text) = text {
                 let idx = LineIndex::new(&text);
                 let offset = idx.offset(&text, pos.line, pos.character);
@@ -1111,7 +1104,9 @@ impl Inner {
                     let b = text.as_bytes();
                     let mut s = offset.min(b.len());
                     while s > 0
-                        && (b[s - 1] == b'_' || b[s - 1].is_ascii_alphanumeric() || b[s - 1] >= 0x80)
+                        && (b[s - 1] == b'_'
+                            || b[s - 1].is_ascii_alphanumeric()
+                            || b[s - 1] >= 0x80)
                     {
                         s -= 1;
                     }

@@ -2253,22 +2253,46 @@ fn std_path_completion_segment_hover_and_stub_definition() {
             .clone()
     };
     let h_std = hover_at(&mut c, 16);
-    assert!(h_std["contents"]["value"].as_str().unwrap().contains("namespace std"), "{h_std}");
+    assert!(
+        h_std["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("namespace std"),
+        "{h_std}"
+    );
     assert_eq!(h_std["range"]["start"]["character"], 15);
     assert_eq!(h_std["range"]["end"]["character"], 18);
 
     let h_sys = hover_at(&mut c, 20);
-    assert!(h_sys["contents"]["value"].as_str().unwrap().contains("namespace std.sys"), "{h_sys}");
+    assert!(
+        h_sys["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("namespace std.sys"),
+        "{h_sys}"
+    );
     assert_eq!(h_sys["range"]["start"]["character"], 19);
     assert_eq!(h_sys["range"]["end"]["character"], 22);
 
     let h_fs = hover_at(&mut c, 24);
-    assert!(h_fs["contents"]["value"].as_str().unwrap().contains("shareable service std.sys.Fs"), "{h_fs}");
+    assert!(
+        h_fs["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("shareable service std.sys.Fs"),
+        "{h_fs}"
+    );
     assert_eq!(h_fs["range"]["start"]["character"], 23);
     assert_eq!(h_fs["range"]["end"]["character"], 25);
 
     let h_read = hover_at(&mut c, 28);
-    assert!(h_read["contents"]["value"].as_str().unwrap().contains("fn std.sys.Fs.read_text"), "{h_read}");
+    assert!(
+        h_read["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("fn std.sys.Fs.read_text"),
+        "{h_read}"
+    );
     assert_eq!(h_read["range"]["start"]["character"], 26);
     assert_eq!(h_read["range"]["end"]["character"], 35);
 
@@ -2284,7 +2308,11 @@ fn std_path_completion_segment_hover_and_stub_definition() {
     let stub_text = fs::read_to_string(stub_path).unwrap();
     let target_line = def_read["range"]["start"]["line"].as_u64().unwrap() as usize;
     assert!(
-        stub_text.lines().nth(target_line).unwrap().contains("fn read_text"),
+        stub_text
+            .lines()
+            .nth(target_line)
+            .unwrap()
+            .contains("fn read_text"),
         "{stub_text}"
     );
 
@@ -2292,7 +2320,11 @@ fn std_path_completion_segment_hover_and_stub_definition() {
     c.did_open(stub_uri, 1, &stub_text);
     // `blood show` for `std.sys.Fs` was cached and only executed once across completion/hover/def.
     assert_eq!(
-        log_lines(&project, "args: show --read-only-store --json --docs std.sys.Fs").len(),
+        log_lines(
+            &project,
+            "args: show --read-only-store --json --docs std.sys.Fs"
+        )
+        .len(),
         1
     );
     assert!(
@@ -2320,7 +2352,8 @@ fn real_blood_std_completion_segment_hover_and_definition() {
     c.did_open(&uri, 1, &disk_source);
 
     // Wait for background std index to load, then check `std.`, `std.sys.`, `std.sys.Fs.` completions.
-    let edited = format!("{disk_source}\nfn probe() {{\n    std.\n    std.sys.\n    std.sys.Fs.\n}}\n");
+    let edited =
+        format!("{disk_source}\nfn probe() {{\n    std.\n    std.sys.\n    std.sys.Fs.\n}}\n");
     c.did_change(&uri, 2, &edited);
     let base_line = disk_source.lines().count() as u32 + 1;
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2338,7 +2371,10 @@ fn real_blood_std_completion_segment_hover_and_definition() {
         if !labels.is_empty() {
             break labels;
         }
-        assert!(Instant::now() < deadline, "real std completion stayed empty");
+        assert!(
+            Instant::now() < deadline,
+            "real std completion stayed empty"
+        );
         thread::sleep(Duration::from_millis(50));
     };
     assert!(std_labels.contains(&"sys".to_string()), "{std_labels:?}");
@@ -2384,7 +2420,10 @@ fn real_blood_std_completion_segment_hover_and_definition() {
         let value = hover["result"]["contents"]["value"]
             .as_str()
             .unwrap_or_else(|| panic!("empty hover at col {col}: {hover}"));
-        assert!(value.contains(needle), "col {col}: expected {needle:?} in:\n{value}");
+        assert!(
+            value.contains(needle),
+            "col {col}: expected {needle:?} in:\n{value}"
+        );
 
         let def = c.request(
             "textDocument/definition",
@@ -2428,7 +2467,10 @@ fn real_blood_compiler_quick_fixes_work_on_unsaved_buffers() {
     let list1 = a1["result"].as_array().unwrap();
     assert!(!list1.is_empty(), "{a1}");
     assert!(
-        list1[0]["title"].as_str().unwrap().contains("needs { std.sys.Fs }"),
+        list1[0]["title"]
+            .as_str()
+            .unwrap()
+            .contains("needs { std.sys.Fs }"),
         "{a1}"
     );
     assert_eq!(
@@ -2453,7 +2495,10 @@ fn real_blood_compiler_quick_fixes_work_on_unsaved_buffers() {
     let list2 = a2["result"].as_array().unwrap();
     assert!(!list2.is_empty(), "{a2}");
     assert!(
-        list2[0]["title"].as_str().unwrap().contains("fails { std.sys.IoError }"),
+        list2[0]["title"]
+            .as_str()
+            .unwrap()
+            .contains("fails { std.sys.IoError }"),
         "{a2}"
     );
 
