@@ -364,6 +364,12 @@ impl Inner {
         if let Some(found) = default_blood_location() {
             return found.to_string_lossy().into_owned();
         }
+        if let Ok(p) = std::env::var("BLOOD_FALLBACK_BIN") {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && PathBuf::from(trimmed).is_file() {
+                return trimmed.to_string();
+            }
+        }
         "blood".to_string()
     }
 

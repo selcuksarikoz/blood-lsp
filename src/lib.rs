@@ -1,13 +1,18 @@
+use std::env;
 use std::fs;
+use std::path::PathBuf;
 
 use serde_json::Value;
 use zed_extension_api::{self as zed, settings::LspSettings, LanguageServerId, Worktree};
 
 const GITHUB_REPO: &str = "selcuksarikoz/blood-lsp";
+const BLOOD_REPO: &str = "anomalyco/blood";
 const VERSION_DIR_PREFIX: &str = "blood-lsp-";
+const BLOOD_DIR_PREFIX: &str = "blood-toolchain-";
 
 struct Blood {
     cached_binary_path: Option<String>,
+    cached_blood_path: Option<String>,
 }
 
 fn initialization(settings: &LspSettings) -> Option<Value> {
@@ -28,20 +33,117 @@ fn asset_name_for_platform(os: zed::Os, arch: zed::Architecture) -> zed::Result<
     }
 }
 
+fn blood_asset_for_platform(
+    os: zed::Os,
+    arch: zed::Architecture,
+    version: &str,
+) -> Option<(String, zed::DownloadedFileType, &'static str)> {
+    let ver = version.trim_start_matches('v');
+    match (os, arch) {
+        (zed::Os::Mac, zed::Architecture::Aarch64) => Some((
+            format!("blood-{ver}-macos-arm64.tar.gz"),
+            zed::DownloadedFileType::GzipTar,
+            "blood",
+        )),
+        (zed::Os::Linux, zed::Architecture::X8664) => Some((
+            format!("blood-{ver}-linux-x86_64.tar.gz"),
+            zed::DownloadedFileType::GzipTar,
+            "blood",
+        )),
+        (zed::Os::Linux, zed::Architecture::Aarch64) => Some((
+            format!("blood-{ver}-linux-arm64.tar.gz"),
+            zed::DownloadedFileType::GzipTar,
+            "blood",
+        )),
+        (zed::Os::Windows, zed::Architecture::X8664) => Some((
+            format!("blood-{ver}-windows-x86_64.zip"),
+            zed::DownloadedFileType::Zip,
+            "blood.exe",
+        )),
+        _ => None,
+    }
+}
+
+fn normalize_host_path(os: zed::Os, path: PathBuf) -> String {
+    let raw = path.to_string_lossy().into_owned();
+    if os == zed::Os::Windows {
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            return raw[1..].to_string();
+        }
+    }
+    raw
+}
+
+fn extract_manifest_toolchain(manifest: &str) -> Option<String> {
+    for line in manifest.lines() {
+        let trimmed = line.split("//").next().unwrap_or("").trim();
+        let Some(rest) = trimmed.strip_prefix("toolchain") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let rest = rest.trim();
+        let Some(after_quote) = rest.strip_prefix('"') else {
+            continue;
+        };
+        let end = after_quote.find('"')?;
+        let ver = after_quote[..end].trim();
+        if !ver.is_empty()
+            && ver
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        {
+            return Some(ver.to_string());
+        }
+    }
+    None
+}
+
+fn blood_download_allowed(opts: Option<&Value>) -> bool {
+    let Some(obj) = opts.and_then(Value::as_object) else {
+        return true;
+    };
+    if obj
+        .get("bloodPath")
+        .or_else(|| obj.get("blood_path"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    if obj
+        .get("downloadBlood")
+        .or_else(|| obj.get("download_blood"))
+        .or_else(|| obj.get("download"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return false;
+    }
+    true
+}
+
 fn is_file(path: &str) -> bool {
     fs::metadata(path).is_ok_and(|stat| stat.is_file())
 }
 
-fn find_cached_binary() -> Option<String> {
+fn find_cached_in_prefix(prefix: &str, exe_name: &str) -> Option<String> {
     let entries = fs::read_dir(".").ok()?;
     let mut versions: Vec<String> = entries
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            if !name.starts_with(VERSION_DIR_PREFIX) {
+            if !name.starts_with(prefix) {
                 return None;
             }
-            let candidate = format!("{name}/blood-lsp");
+            let candidate = format!("{name}/{exe_name}");
             if is_file(&candidate) {
                 Some(candidate)
             } else {
@@ -53,7 +155,7 @@ fn find_cached_binary() -> Option<String> {
     versions.pop()
 }
 
-fn cleanup_old_versions(keep_dir: &str) {
+fn cleanup_old_dirs(prefix: &str, keep_dir: &str) {
     let Ok(entries) = fs::read_dir(".") else {
         return;
     };
@@ -61,7 +163,7 @@ fn cleanup_old_versions(keep_dir: &str) {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if name.starts_with(VERSION_DIR_PREFIX) && name != keep_dir {
+        if name.starts_with(prefix) && name != keep_dir {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
@@ -100,7 +202,7 @@ impl Blood {
         ) {
             Ok(release) => release,
             Err(err) => {
-                if let Some(existing) = find_cached_binary() {
+                if let Some(existing) = find_cached_in_prefix(VERSION_DIR_PREFIX, "blood-lsp") {
                     self.cached_binary_path = Some(existing.clone());
                     return Ok(existing);
                 }
@@ -131,11 +233,117 @@ impl Blood {
             )
             .map_err(|e| format!("failed to download `{asset_name}`: {e}"))?;
             zed::make_file_executable(&binary_path)?;
-            cleanup_old_versions(&version_dir);
+            cleanup_old_dirs(VERSION_DIR_PREFIX, &version_dir);
         }
 
         self.cached_binary_path = Some(binary_path.clone());
         Ok(binary_path)
+    }
+
+    /// Downloads the official Blood toolchain (`blood` + `std-store`) into Zed's
+    /// extension work directory when `blood` is not already on `PATH`.
+    /// Returns an absolute host path for `BLOOD_FALLBACK_BIN`, or `None` on skip/failure.
+    fn fallback_blood_binary_path(
+        &mut self,
+        id: &LanguageServerId,
+        worktree: &Worktree,
+        opts: Option<&Value>,
+    ) -> Option<String> {
+        if !blood_download_allowed(opts) || worktree.which("blood").is_some() {
+            return None;
+        }
+        let (os, arch) = zed::current_platform();
+        let exe_name = if os == zed::Os::Windows {
+            "blood.exe"
+        } else {
+            "blood"
+        };
+
+        if let Some(rel) = self.cached_blood_path.as_deref().filter(|p| is_file(p)) {
+            let abs = env::current_dir().ok()?.join(rel);
+            return Some(normalize_host_path(os, abs));
+        }
+
+        let pinned = worktree
+            .read_text_file("workspace.blood")
+            .ok()
+            .and_then(|s| extract_manifest_toolchain(&s))
+            .or_else(|| {
+                worktree
+                    .read_text_file("package.blood")
+                    .ok()
+                    .and_then(|s| extract_manifest_toolchain(&s))
+            });
+
+        // Fast path: pinned toolchain already cached on disk.
+        if let Some(ref ver) = pinned {
+            let tag = if ver.starts_with('v') {
+                ver.clone()
+            } else {
+                format!("v{ver}")
+            };
+            let rel = format!("{BLOOD_DIR_PREFIX}{tag}/{exe_name}");
+            if is_file(&rel) {
+                self.cached_blood_path = Some(rel.clone());
+                let abs = env::current_dir().ok()?.join(rel);
+                return Some(normalize_host_path(os, abs));
+            }
+        }
+
+        zed::set_language_server_installation_status(
+            id,
+            &zed::LanguageServerInstallationStatus::CheckingForUpdate,
+        );
+        let release = match pinned {
+            Some(ref ver) => {
+                let tag = if ver.starts_with('v') {
+                    ver.clone()
+                } else {
+                    format!("v{ver}")
+                };
+                zed::github_release_by_tag_name(BLOOD_REPO, &tag)
+            }
+            None => zed::latest_github_release(
+                BLOOD_REPO,
+                zed::GithubReleaseOptions {
+                    require_assets: true,
+                    pre_release: false,
+                },
+            ),
+        };
+
+        let release = match release {
+            Ok(r) => r,
+            Err(_) => {
+                let existing = find_cached_in_prefix(BLOOD_DIR_PREFIX, exe_name)?;
+                self.cached_blood_path = Some(existing.clone());
+                let abs = env::current_dir().ok()?.join(existing);
+                return Some(normalize_host_path(os, abs));
+            }
+        };
+
+        let (asset_name, file_type, exe) = blood_asset_for_platform(os, arch, &release.version)?;
+        let asset = release.assets.iter().find(|a| a.name == asset_name)?;
+        let version_dir = format!("{BLOOD_DIR_PREFIX}{}", release.version);
+        let rel_path = format!("{version_dir}/{exe}");
+
+        if !is_file(&rel_path) {
+            zed::set_language_server_installation_status(
+                id,
+                &zed::LanguageServerInstallationStatus::Downloading,
+            );
+            if zed::download_file(&asset.download_url, &version_dir, file_type).is_err() {
+                return None;
+            }
+            if os != zed::Os::Windows {
+                let _ = zed::make_file_executable(&rel_path);
+            }
+            cleanup_old_dirs(BLOOD_DIR_PREFIX, &version_dir);
+        }
+
+        self.cached_blood_path = Some(rel_path.clone());
+        let abs = env::current_dir().ok()?.join(rel_path);
+        Some(normalize_host_path(os, abs))
     }
 }
 
@@ -143,6 +351,7 @@ impl zed::Extension for Blood {
     fn new() -> Self {
         Self {
             cached_binary_path: None,
+            cached_blood_path: None,
         }
     }
 
@@ -152,17 +361,29 @@ impl zed::Extension for Blood {
         worktree: &Worktree,
     ) -> zed::Result<zed::Command> {
         let settings = LspSettings::for_worktree(id.as_ref(), worktree)?;
+        let init_opts = initialization(&settings);
         let binary = settings.binary.unwrap_or(zed::settings::CommandSettings {
             path: None,
             arguments: None,
             env: None,
         });
         let command = self.language_server_binary_path(id, worktree, binary.path)?;
-        Ok(zed::Command {
-            command,
-            args: binary.arguments.unwrap_or_else(|| vec!["--stdio".into()]),
-            env: binary.env.unwrap_or_default().into_iter().collect(),
-        })
+        let args = binary.arguments.unwrap_or_else(|| vec!["--stdio".into()]);
+        let mut env: Vec<(String, String)> = binary.env.unwrap_or_default().into_iter().collect();
+
+        let explicit_blood_arg = args
+            .iter()
+            .any(|a| a == "--blood" || a.starts_with("--blood="));
+        let explicit_blood_env = env.iter().any(|(k, _)| k == "BLOOD_BIN");
+        if !explicit_blood_arg && !explicit_blood_env {
+            if let Some(fallback_blood) =
+                self.fallback_blood_binary_path(id, worktree, init_opts.as_ref())
+            {
+                env.push(("BLOOD_FALLBACK_BIN".into(), fallback_blood));
+            }
+        }
+
+        Ok(zed::Command { command, args, env })
     }
 
     fn language_server_initialization_options(
@@ -395,6 +616,47 @@ mod tests {
         assert_eq!(
             (sym_label.filter_range.start, sym_label.filter_range.end),
             (5, 11)
+        );
+    }
+
+    #[test]
+    fn resolves_blood_toolchain_assets_manifest_pins_and_opt_out() {
+        let (mac_name, _, mac_exe) =
+            blood_asset_for_platform(zed::Os::Mac, zed::Architecture::Aarch64, "v0.0.27").unwrap();
+        assert_eq!(mac_name, "blood-0.0.27-macos-arm64.tar.gz");
+        assert_eq!(mac_exe, "blood");
+
+        let (lin_name, _, _) =
+            blood_asset_for_platform(zed::Os::Linux, zed::Architecture::X8664, "0.0.26").unwrap();
+        assert_eq!(lin_name, "blood-0.0.26-linux-x86_64.tar.gz");
+
+        let (win_name, _, win_exe) =
+            blood_asset_for_platform(zed::Os::Windows, zed::Architecture::X8664, "v0.0.27")
+                .unwrap();
+        assert_eq!(win_name, "blood-0.0.27-windows-x86_64.zip");
+        assert_eq!(win_exe, "blood.exe");
+
+        assert!(
+            blood_asset_for_platform(zed::Os::Mac, zed::Architecture::X8664, "v0.0.27").is_none()
+        );
+
+        let manifest = "Package {\n    name: \"demo\"\n    toolchain: \"0.0.26\"\n}\n";
+        assert_eq!(
+            extract_manifest_toolchain(manifest).as_deref(),
+            Some("0.0.26")
+        );
+        assert_eq!(extract_manifest_toolchain("Package { name: \"x\" }"), None);
+
+        assert!(blood_download_allowed(None));
+        assert!(!blood_download_allowed(Some(
+            &json!({"downloadBlood": false})
+        )));
+        assert!(!blood_download_allowed(Some(
+            &json!({"bloodPath": "/opt/blood"})
+        )));
+        assert_eq!(
+            normalize_host_path(zed::Os::Windows, PathBuf::from("/C:/Users/test/blood.exe")),
+            "C:/Users/test/blood.exe"
         );
     }
 }
