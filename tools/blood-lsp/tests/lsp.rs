@@ -2398,3 +2398,98 @@ fn real_blood_std_completion_segment_hover_and_definition() {
 
     c.shutdown_and_exit();
 }
+
+#[test]
+#[ignore = "requires real blood toolchain"]
+fn real_blood_compiler_quick_fixes_work_on_unsaved_buffers() {
+    let demo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../demo")
+        .canonicalize()
+        .expect("demo dir");
+    let services = demo_dir.join("src/services.blood");
+    let uri = format!("file://{}", services.display());
+    let root_uri = format!("file://{}", demo_dir.display());
+
+    let mut c = Client::spawn(&["--blood", "blood"], &[]);
+    c.initialize(&root_uri, json!({"lint": {"enable": false}}));
+
+    // 1. Missing `needs { std.sys.Fs }` -> instant quick fix inserts it.
+    let s1 = "namespace blood_demo\n\npub fn read_limit() -> u64 {\n    let text = std.sys.Fs.read_text(\"limit.txt\") ?? \"10\"\n    std.num.parse_u64(text.trim()) ?? 10\n}\n";
+    c.did_open(&uri, 1, s1);
+    let d1 = c.wait_diagnostics(&uri, |ds| codes(ds).contains(&"service_wiring".into()));
+    let a1 = c.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": {"uri": uri},
+            "range": {"start": {"line": 3, "character": 20}, "end": {"line": 3, "character": 20}},
+            "context": {"diagnostics": d1["params"]["diagnostics"]}
+        }),
+    );
+    let list1 = a1["result"].as_array().unwrap();
+    assert!(!list1.is_empty(), "{a1}");
+    assert!(
+        list1[0]["title"].as_str().unwrap().contains("needs { std.sys.Fs }"),
+        "{a1}"
+    );
+    assert_eq!(
+        list1[0]["edit"]["changes"][&uri][0]["newText"],
+        " needs { std.sys.Fs }"
+    );
+
+    // 2. Missing `fails { std.sys.IoError }` -> instant quick fix inserts it.
+    let s2 = "namespace blood_demo\n\npub fn read_limit() -> str needs { std.sys.Fs } {\n    std.sys.Fs.read_text(\"limit.txt\")?\n}\n";
+    c.did_change(&uri, 2, s2);
+    let d2 = c.wait_publish_version(&uri, 2, |ds| {
+        codes(ds).contains(&"unhandled_failure".into())
+    });
+    let a2 = c.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": {"uri": uri},
+            "range": {"start": {"line": 3, "character": 10}, "end": {"line": 3, "character": 10}},
+            "context": {"diagnostics": d2["params"]["diagnostics"]}
+        }),
+    );
+    let list2 = a2["result"].as_array().unwrap();
+    assert!(!list2.is_empty(), "{a2}");
+    assert!(
+        list2[0]["title"].as_str().unwrap().contains("fails { std.sys.IoError }"),
+        "{a2}"
+    );
+
+    // 3. `let mut` -> instant quick fix removes `mut `.
+    let s3 = "namespace blood_demo\n\npub fn read_limit() -> u64 {\n    let mut x: u64 = 1\n    x += 1\n    x\n}\n";
+    c.did_change(&uri, 3, s3);
+    let d3 = c.wait_publish_version(&uri, 3, |ds| codes(ds).contains(&"old_syntax".into()));
+    let a3 = c.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": {"uri": uri},
+            "range": {"start": {"line": 3, "character": 9}, "end": {"line": 3, "character": 9}},
+            "context": {"diagnostics": d3["params"]["diagnostics"]}
+        }),
+    );
+    let list3 = a3["result"].as_array().unwrap();
+    assert!(!list3.is_empty(), "{a3}");
+    assert_eq!(list3[0]["edit"]["changes"][&uri][0]["newText"], "");
+
+    // 4. `convention_mismatch` -> instant quick fix inserts `mut `.
+    let s4 = "namespace blood_demo\n\npub fn bump(mut x: u64) { x += 1 }\npub fn read_limit() -> u64 {\n    let v: u64 = 1\n    bump(v)\n    v\n}\n";
+    c.did_change(&uri, 4, s4);
+    let d4 = c.wait_publish_version(&uri, 4, |ds| {
+        codes(ds).contains(&"convention_mismatch".into())
+    });
+    let a4 = c.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": {"uri": uri},
+            "range": {"start": {"line": 5, "character": 9}, "end": {"line": 5, "character": 9}},
+            "context": {"diagnostics": d4["params"]["diagnostics"]}
+        }),
+    );
+    let list4 = a4["result"].as_array().unwrap();
+    assert!(!list4.is_empty(), "{a4}");
+    assert_eq!(list4[0]["edit"]["changes"][&uri][0]["newText"], "mut ");
+
+    c.shutdown_and_exit();
+}

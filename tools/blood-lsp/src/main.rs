@@ -11,6 +11,7 @@ mod lexer;
 mod lint;
 mod member_completion;
 mod process;
+mod quickfix;
 mod rpc;
 mod server;
 mod symbols;

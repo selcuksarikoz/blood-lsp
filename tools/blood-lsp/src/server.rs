@@ -20,6 +20,7 @@ use crate::features;
 use crate::formatter::{format_range, format_text};
 use crate::lexer::lex;
 use crate::lint::{self, LintDiagnostic};
+use crate::quickfix;
 use crate::rpc;
 use crate::symbols::{self, SymbolIndex};
 use crate::text::{uri_to_path, LineIndex};
@@ -1437,9 +1438,7 @@ impl Inner {
         let Some(uri) = uri_of(params) else {
             return json!([]);
         };
-        if !self.config.lock().unwrap().lint.enable {
-            return json!([]);
-        }
+        let lint_enabled = self.config.lock().unwrap().lint.enable;
         let range = params
             .get("range")
             .and_then(parse_range)
@@ -1471,35 +1470,47 @@ impl Inner {
             };
             (doc.lint_findings.clone(), doc.text.clone(), doc.version)
         };
-        if !findings.iter().any(|f| f.fixable) {
-            return json!([]);
-        }
-        let allow_quickfix = features::kind_allowed(only.as_deref(), "quickfix");
-        let allow_fix_all = features::kind_allowed(only.as_deref(), "source.fixAll");
-        if !allow_quickfix && !allow_fix_all {
-            return json!([]);
-        }
-        if !allow_fix_all {
-            // Quick-fix only: compute the (more expensive) fix lazily, and
-            // only when a fixable finding is actually relevant here.
-            let relevant = findings.iter().any(|f| {
-                f.fixable
-                    && (context_codes.iter().any(|c| c == &f.rule)
-                        || features::ranges_overlap_in_text(f.range, range, &text))
-            });
-            if !relevant {
-                return json!([]);
-            }
-        }
-        let edits = self.fix_edits_for(uri, cancelled);
-        let mut actions = features::code_actions(
+        let child_diags = self
+            .child_diags
+            .lock()
+            .unwrap()
+            .get(uri)
+            .cloned()
+            .unwrap_or_default();
+
+        let active_findings: &[LintDiagnostic] = if lint_enabled { &findings } else { &[] };
+        let mut actions = quickfix::quick_fixes(
             uri,
-            &findings,
+            &text,
+            &child_diags,
+            active_findings,
             range,
             &context_codes,
             only.as_deref(),
-            edits.as_deref(),
         );
+
+        let allow_quickfix = features::kind_allowed(only.as_deref(), "quickfix");
+        let allow_fix_all = features::kind_allowed(only.as_deref(), "source.fixAll");
+        if lint_enabled && findings.iter().any(|f| f.fixable) && (allow_quickfix || allow_fix_all) {
+            let need_lint_fix = allow_fix_all
+                || findings.iter().any(|f| {
+                    f.fixable
+                        && (context_codes.iter().any(|c| c == &f.rule)
+                            || features::ranges_overlap_in_text(f.range, range, &text))
+                });
+            if need_lint_fix {
+                let edits = self.fix_edits_for(uri, cancelled);
+                actions.extend(features::code_actions(
+                    uri,
+                    &findings,
+                    range,
+                    &context_codes,
+                    only.as_deref(),
+                    edits.as_deref(),
+                ));
+            }
+        }
+
         if self.versioned_edits.load(Ordering::Relaxed) {
             for action in &mut actions {
                 if let Some(edits) = action
