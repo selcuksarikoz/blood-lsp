@@ -2166,3 +2166,235 @@ fn timed_out_lint_releases_worker_for_next_document() {
     }
     c.shutdown_and_exit();
 }
+
+#[test]
+fn std_path_completion_segment_hover_and_stub_definition() {
+    let project = TempProject::new("stdsym");
+    let source = concat!(
+        "namespace blood_demo\n\n",
+        "pub fn read_limit() -> u64 needs { std.sys.Fs } {\n",
+        "    let text = std.sys.Fs.read_text(\"limit.txt\") ?? \"10\"\n",
+        "    std.\n",
+        "    std.sys.\n",
+        "    std.sys.Fs.\n",
+        "}\n"
+    );
+    project.write("src/services.blood", source);
+    let uri = project.uri("src/services.blood");
+    let log = project.log_env();
+
+    let mut c = Client::with_fake(
+        &[],
+        &[
+            ("FAKE_BLOOD_LOG", &log),
+            ("FAKE_BLOOD_SYMBOLS", "1"),
+            ("FAKE_BLOOD_NULL_DEF", "1"),
+        ],
+    );
+    c.initialize(&project.root_uri(), json!({"lint": {"enable": false}}));
+    c.did_open(&uri, 1, source);
+    // Wait for background `blood map` indexing to populate the stdlib index.
+    project.wait_log("args: map --read-only-store --json --sig --docs std.*");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let std_labels = loop {
+        let resp = c.request(
+            "textDocument/completion",
+            json!({"textDocument": {"uri": uri}, "position": {"line": 4, "character": 8}}),
+        );
+        let labels: Vec<String> = resp["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["label"].as_str().map(str::to_string))
+            .collect();
+        if !labels.is_empty() {
+            break labels;
+        }
+        assert!(Instant::now() < deadline, "std completion stayed empty");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(std_labels.contains(&"sys".to_string()), "{std_labels:?}");
+    assert!(std_labels.contains(&"num".to_string()), "{std_labels:?}");
+
+    // `std.sys.` completes `Fs` and `MemFs`.
+    let sys_resp = c.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": uri}, "position": {"line": 5, "character": 12}}),
+    );
+    let sys_labels: Vec<&str> = sys_resp["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(sys_labels, vec!["Fs", "MemFs"]);
+
+    // `std.sys.Fs.` triggers on-demand `blood show` once and returns service operations + fns.
+    let fs_resp = c.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": uri}, "position": {"line": 6, "character": 15}}),
+    );
+    let fs_labels: Vec<&str> = fs_resp["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["label"].as_str().unwrap())
+        .collect();
+    assert!(fs_labels.contains(&"read_text"), "{fs_labels:?}");
+    assert!(fs_labels.contains(&"copy_file"), "{fs_labels:?}");
+    assert!(!fs_labels.contains(&"read_prealloc_fd"), "{fs_labels:?}");
+
+    // Hover resolves `std`, `sys`, `Fs`, and `read_text` separately with exact ranges.
+    let hover_at = |c: &mut Client, ch: u32| -> Value {
+        c.request(
+            "textDocument/hover",
+            json!({"textDocument": {"uri": uri}, "position": {"line": 3, "character": ch}}),
+        )["result"]
+            .clone()
+    };
+    let h_std = hover_at(&mut c, 16);
+    assert!(h_std["contents"]["value"].as_str().unwrap().contains("namespace std"), "{h_std}");
+    assert_eq!(h_std["range"]["start"]["character"], 15);
+    assert_eq!(h_std["range"]["end"]["character"], 18);
+
+    let h_sys = hover_at(&mut c, 20);
+    assert!(h_sys["contents"]["value"].as_str().unwrap().contains("namespace std.sys"), "{h_sys}");
+    assert_eq!(h_sys["range"]["start"]["character"], 19);
+    assert_eq!(h_sys["range"]["end"]["character"], 22);
+
+    let h_fs = hover_at(&mut c, 24);
+    assert!(h_fs["contents"]["value"].as_str().unwrap().contains("shareable service std.sys.Fs"), "{h_fs}");
+    assert_eq!(h_fs["range"]["start"]["character"], 23);
+    assert_eq!(h_fs["range"]["end"]["character"], 25);
+
+    let h_read = hover_at(&mut c, 28);
+    assert!(h_read["contents"]["value"].as_str().unwrap().contains("fn std.sys.Fs.read_text"), "{h_read}");
+    assert_eq!(h_read["range"]["start"]["character"], 26);
+    assert_eq!(h_read["range"]["end"]["character"], 35);
+
+    // Go-to-definition falls back to generated read-only stdlib stubs when child returns null.
+    let def_read = c.request(
+        "textDocument/definition",
+        json!({"textDocument": {"uri": uri}, "position": {"line": 3, "character": 28}}),
+    )["result"]
+        .clone();
+    let stub_uri = def_read["uri"].as_str().expect("stub uri");
+    assert!(stub_uri.ends_with("std/sys/fs.blood"), "{def_read}");
+    let stub_path = stub_uri.strip_prefix("file://").unwrap();
+    let stub_text = fs::read_to_string(stub_path).unwrap();
+    let target_line = def_read["range"]["start"]["line"].as_u64().unwrap() as usize;
+    assert!(
+        stub_text.lines().nth(target_line).unwrap().contains("fn read_text"),
+        "{stub_text}"
+    );
+
+    // Opening the generated stub file does not forward didOpen to the child compiler.
+    c.did_open(stub_uri, 1, &stub_text);
+    // `blood show` for `std.sys.Fs` was cached and only executed once across completion/hover/def.
+    assert_eq!(
+        log_lines(&project, "args: show --read-only-store --json --docs std.sys.Fs").len(),
+        1
+    );
+    assert!(
+        !project.log_text().contains(stub_uri),
+        "stub URI must not be forwarded to child blood lsp"
+    );
+
+    c.shutdown_and_exit();
+}
+
+#[test]
+#[ignore = "requires real blood toolchain"]
+fn real_blood_std_completion_segment_hover_and_definition() {
+    let demo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../demo")
+        .canonicalize()
+        .expect("demo dir");
+    let services = demo_dir.join("src/services.blood");
+    let disk_source = fs::read_to_string(&services).unwrap();
+    let uri = format!("file://{}", services.display());
+    let root_uri = format!("file://{}", demo_dir.display());
+
+    let mut c = Client::spawn(&["--blood", "blood"], &[]);
+    c.initialize(&root_uri, json!({"lint": {"enable": false}}));
+    c.did_open(&uri, 1, &disk_source);
+
+    // Wait for background std index to load, then check `std.`, `std.sys.`, `std.sys.Fs.` completions.
+    let edited = format!("{disk_source}\nfn probe() {{\n    std.\n    std.sys.\n    std.sys.Fs.\n}}\n");
+    c.did_change(&uri, 2, &edited);
+    let base_line = disk_source.lines().count() as u32 + 1;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let std_labels = loop {
+        let resp = c.request(
+            "textDocument/completion",
+            json!({"textDocument": {"uri": uri}, "position": {"line": base_line + 1, "character": 8}}),
+        );
+        let labels: Vec<String> = resp["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["label"].as_str().map(str::to_string))
+            .collect();
+        if !labels.is_empty() {
+            break labels;
+        }
+        assert!(Instant::now() < deadline, "real std completion stayed empty");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(std_labels.contains(&"sys".to_string()), "{std_labels:?}");
+    assert!(std_labels.contains(&"num".to_string()), "{std_labels:?}");
+
+    let sys_resp = c.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": uri}, "position": {"line": base_line + 2, "character": 12}}),
+    );
+    let sys_labels: Vec<&str> = sys_resp["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["label"].as_str().unwrap())
+        .collect();
+    assert!(sys_labels.contains(&"Fs"), "{sys_labels:?}");
+    assert!(sys_labels.contains(&"MemFs"), "{sys_labels:?}");
+
+    let fs_resp = c.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": uri}, "position": {"line": base_line + 3, "character": 15}}),
+    );
+    let fs_labels: Vec<&str> = fs_resp["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["label"].as_str().unwrap())
+        .collect();
+    assert!(fs_labels.contains(&"read_text"), "{fs_labels:?}");
+
+    // Restore original clean document and test per-segment hover + definition on line 3.
+    c.did_change(&uri, 3, &disk_source);
+    for (col, needle) in [
+        (16, "namespace std"),
+        (20, "namespace std.sys"),
+        (24, "shareable service std.sys.Fs"),
+        (28, "fn std.sys.Fs.read_text"),
+    ] {
+        let hover = c.request(
+            "textDocument/hover",
+            json!({"textDocument": {"uri": uri}, "position": {"line": 3, "character": col}}),
+        );
+        let value = hover["result"]["contents"]["value"]
+            .as_str()
+            .unwrap_or_else(|| panic!("empty hover at col {col}: {hover}"));
+        assert!(value.contains(needle), "col {col}: expected {needle:?} in:\n{value}");
+
+        let def = c.request(
+            "textDocument/definition",
+            json!({"textDocument": {"uri": uri}, "position": {"line": 3, "character": col}}),
+        );
+        assert!(
+            def["result"]["uri"].as_str().is_some(),
+            "col {col}: expected definition location, got {def}"
+        );
+    }
+
+    c.shutdown_and_exit();
+}

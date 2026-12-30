@@ -13,6 +13,7 @@ mod member_completion;
 mod process;
 mod rpc;
 mod server;
+mod symbols;
 mod text;
 mod types;
 

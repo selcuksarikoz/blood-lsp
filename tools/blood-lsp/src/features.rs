@@ -203,8 +203,19 @@ fn position_of(text: &str, idx: &LineIndex, offset: usize) -> Value {
 
 /// Local, syntax-aware completion: attributes after `@`, plus keywords,
 /// primitive types and identifiers from the current document. Member
-/// completion after `.` uses only explicit, same-file struct type annotations.
+/// completion after `.` uses explicit same-file struct types and, when
+/// available, the cached symbol index (`std.`, `std.sys.`, `std.sys.Fs.`, etc.).
+#[cfg(test)]
 pub fn completion(text: &str, offset: usize, enabled: bool) -> Value {
+    completion_with_symbols(text, offset, enabled, None)
+}
+
+pub fn completion_with_symbols(
+    text: &str,
+    offset: usize,
+    enabled: bool,
+    symbols: Option<&crate::symbols::SymbolIndex>,
+) -> Value {
     let empty = json!({"isIncomplete": false, "items": []});
     if !enabled {
         return empty;
@@ -251,8 +262,24 @@ pub fn completion(text: &str, offset: usize, enabled: bool) -> Value {
     }
 
     if before == b'.' {
-        return json!({"isIncomplete": false, "items":
-            crate::member_completion::complete(&tokens, prefix_start, prefix, &edit_range)});
+        let mut dot_items =
+            crate::member_completion::complete(&tokens, prefix_start, prefix, &edit_range);
+        if dot_items.is_empty() {
+            if let Some(sym_idx) = symbols {
+                if let Some(dotted) =
+                    crate::symbols::dotted_path_before_dot(&tokens, prefix_start)
+                {
+                    let doc_ns = crate::symbols::document_namespace(&tokens);
+                    dot_items = sym_idx.complete_path(
+                        &dotted,
+                        prefix,
+                        doc_ns.as_deref(),
+                        &edit_range,
+                    );
+                }
+            }
+        }
+        return json!({"isIncomplete": false, "items": dot_items});
     }
 
     // Collect document identifiers with their use sites.

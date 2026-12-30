@@ -80,13 +80,23 @@ pub fn complete(
                 return vec![];
             };
             let mut body = args_end + 1;
-            while ts.get(body).is_some_and(|t| t.kind == TokenKind::Newline) {
-                body += 1;
-            }
-            if ts.get(body).is_some_and(|t| t.text == "->") {
-                body += 2;
-                while ts.get(body).is_some_and(|t| t.kind == TokenKind::Newline) {
-                    body += 1;
+            while body < ts.len() {
+                match ts[body].text.as_str() {
+                    "needs" | "fails" | "from" | "ensures" | "requires" => {
+                        body += 1;
+                        while ts.get(body).is_some_and(|t| t.kind == TokenKind::Newline) {
+                            body += 1;
+                        }
+                        if ts.get(body).is_some_and(|t| t.text == "{") {
+                            let Some(end) = closing(&ts, body, "{", "}") else {
+                                return vec![];
+                            };
+                            body = end + 1;
+                        }
+                    }
+                    "{" => break,
+                    "fn" | "struct" | "enum" | "service" | "trait" | "impl" | "test" => break,
+                    _ => body += 1,
                 }
             }
             if ts.get(body).is_some_and(|t| t.text == "{") {
@@ -218,6 +228,10 @@ mod tests {
     #[test]
     fn fields_follow_explicit_parameter_and_local_types() {
         assert_eq!(labels("pub fn f(p: Point) { p.| }"), ["x", "y"]);
+        assert_eq!(
+            labels("pub fn f(p: Point) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { p.| }"),
+            ["x", "y"]
+        );
         assert_eq!(
             labels("pub fn f() { let p: Point = Point { x: 1, y: 2 }\n p.x| }"),
             ["x"]

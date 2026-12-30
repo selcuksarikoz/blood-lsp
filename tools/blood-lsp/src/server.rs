@@ -18,8 +18,10 @@ use serde_json::{json, Value};
 use crate::config::Config;
 use crate::features;
 use crate::formatter::{format_range, format_text};
+use crate::lexer::lex;
 use crate::lint::{self, LintDiagnostic};
 use crate::rpc;
+use crate::symbols::{self, SymbolIndex};
 use crate::text::{uri_to_path, LineIndex};
 use crate::types::{parse_position, parse_range, Position, Range, TextEdit};
 
@@ -206,10 +208,12 @@ impl ChildProc {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum PendingKind {
     Init,
     Forwarded,
+    Hover { uri: String, pos: Position },
+    Definition { uri: String, pos: Position },
 }
 
 struct PendingEntry {
@@ -228,6 +232,36 @@ struct LintJob {
     delay_ms: u64,
 }
 
+struct IndexJob {
+    root: PathBuf,
+    load_std: bool,
+    delay_ms: u64,
+}
+
+enum QueryJob {
+    Completion {
+        id: Value,
+        uri: String,
+        pos: Position,
+        show_target: String,
+        root: PathBuf,
+    },
+    Hover {
+        id: Value,
+        uri: String,
+        pos: Position,
+        show_target: String,
+        root: PathBuf,
+    },
+    Definition {
+        id: Value,
+        uri: String,
+        pos: Position,
+        show_target: Option<String>,
+        root: PathBuf,
+    },
+}
+
 struct CodeActionJob {
     id: Value,
     params: Value,
@@ -243,6 +277,7 @@ pub struct Inner {
     config: Mutex<Config>,
     root: Mutex<Option<PathBuf>>,
     docs: Mutex<HashMap<String, Document>>,
+    symbols: Mutex<SymbolIndex>,
     child_diags: Mutex<HashMap<String, Vec<Value>>>,
     pending: Mutex<Pending>,
     child: Mutex<Option<ChildProc>>,
@@ -253,6 +288,8 @@ pub struct Inner {
     startup_warning: Mutex<Option<String>>,
     shutdown_requested: AtomicBool,
     lint_tx: Sender<LintJob>,
+    index_tx: Sender<IndexJob>,
+    query_tx: SyncSender<QueryJob>,
     action_tx: SyncSender<CodeActionJob>,
     actions: Mutex<HashMap<String, Arc<AtomicBool>>>,
     next_doc_gen: AtomicU64,
@@ -352,7 +389,9 @@ impl Inner {
         self.on_child_exit();
         match kind {
             PendingKind::Init => self.finish_initialize_without_child(id),
-            PendingKind::Forwarded => {
+            PendingKind::Forwarded
+            | PendingKind::Hover { .. }
+            | PendingKind::Definition { .. } => {
                 let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
                 self.respond_without_child(id, method);
             }
@@ -424,7 +463,9 @@ impl Inner {
                         self.send_response(&entry.id, init_result_without_child());
                     }
                 }
-                PendingKind::Forwarded => {
+                PendingKind::Forwarded
+                | PendingKind::Hover { .. }
+                | PendingKind::Definition { .. } => {
                     self.send_error(&entry.id, -32603, "blood lsp exited unexpectedly");
                 }
             }
@@ -483,6 +524,32 @@ impl Inner {
                         };
                         self.initialized.store(true, Ordering::SeqCst);
                         self.send_response(&e.id, result);
+                    }
+                    Some(e) if matches!(e.kind, PendingKind::Hover { .. }) => {
+                        let empty = msg.get("error").is_none()
+                            && msg.get("result").map(Value::is_null).unwrap_or(true);
+                        if empty {
+                            if let PendingKind::Hover { uri, pos } = e.kind {
+                                self.resolve_hover_fallback(&e.id, &uri, pos);
+                            } else {
+                                self.send(&msg);
+                            }
+                        } else {
+                            self.send(&msg);
+                        }
+                    }
+                    Some(e) if matches!(e.kind, PendingKind::Definition { .. }) => {
+                        let empty =
+                            msg.get("error").is_none() && is_empty_location(msg.get("result"));
+                        if empty {
+                            if let PendingKind::Definition { uri, pos } = e.kind {
+                                self.resolve_definition_fallback(&e.id, &uri, pos);
+                            } else {
+                                self.send(&msg);
+                            }
+                        } else {
+                            self.send(&msg);
+                        }
                     }
                     Some(_) => self.send(&msg),
                     // A response nobody is waiting for (e.g. after the child
@@ -558,6 +625,13 @@ impl Inner {
                     .and_then(uri_to_path)
             });
         *self.root.lock().unwrap() = root.clone();
+
+        if self.opts.spawn_child {
+            if let Some(dir) = root.as_ref().filter(|d| d.is_dir()) {
+                let pkg_root = lint::find_project_root(dir).unwrap_or_else(|| dir.clone());
+                self.schedule_index(pkg_root, true, 0);
+            }
+        }
 
         if self.spawn_child(root) {
             self.forward_request(msg, id, PendingKind::Init);
@@ -658,9 +732,14 @@ impl Inner {
             .to_string();
         let version = version_of(&params);
         let path = uri_to_path(&uri);
-        let dirty = match path.as_ref().map(fs::read_to_string) {
-            Some(Ok(disk)) => disk != text,
-            _ => true,
+        let stub = self.is_stub_uri(&uri);
+        let dirty = if stub {
+            false
+        } else {
+            match path.as_ref().map(fs::read_to_string) {
+                Some(Ok(disk)) => disk != text,
+                _ => true,
+            }
         };
         let gen = {
             let mut docs = self.docs.lock().unwrap();
@@ -670,7 +749,7 @@ impl Inner {
                 Document {
                     text,
                     version,
-                    path,
+                    path: path.clone(),
                     gen,
                     dirty,
                     lint_findings: Vec::new(),
@@ -679,6 +758,9 @@ impl Inner {
             );
             gen
         };
+        if stub {
+            return;
+        }
         // Drop stale child diagnostics for a previous open before the child can
         // publish fresh ones for this `didOpen` (avoids a clear-after-publish race).
         {
@@ -686,6 +768,17 @@ impl Inner {
             self.child_diags.lock().unwrap().remove(&uri);
         }
         self.forward_raw(msg);
+        if self.opts.spawn_child {
+            if let Some(pkg_root) = path.as_deref().and_then(lint::find_project_root) {
+                let (std_loaded, same_root) = {
+                    let s = self.symbols.lock().unwrap();
+                    (s.std_loaded(), s.ws_root() == Some(pkg_root.as_path()))
+                };
+                if !std_loaded || !same_root {
+                    self.schedule_index(pkg_root, !std_loaded, 0);
+                }
+            }
+        }
         let cfg = self.config.lock().unwrap().clone();
         if cfg.lint.enable && !dirty {
             self.schedule_lint(&uri, gen, 0);
@@ -717,6 +810,9 @@ impl Inner {
                     doc.version = version;
                 }
             }
+        }
+        if self.is_stub_uri(&uri) {
+            return;
         }
         self.forward_raw(msg);
         if cleared_lint {
@@ -759,7 +855,7 @@ impl Inner {
         let Some(uri) = uri_of(&params).map(str::to_string) else {
             return;
         };
-        let gen = {
+        let (gen, path) = {
             let mut docs = self.docs.lock().unwrap();
             match docs.get_mut(&uri) {
                 Some(doc) => {
@@ -769,12 +865,20 @@ impl Inner {
                     if let Some(text) = params.get("text").and_then(Value::as_str) {
                         doc.text = text.to_string();
                     }
-                    doc.gen
+                    (doc.gen, doc.path.clone())
                 }
-                None => 0,
+                None => (0, None),
             }
         };
+        if self.is_stub_uri(&uri) {
+            return;
+        }
         self.forward_raw(msg);
+        if self.opts.spawn_child {
+            if let Some(pkg_root) = path.as_deref().and_then(lint::find_project_root) {
+                self.schedule_index(pkg_root, false, 150);
+            }
+        }
         let cfg = self.config.lock().unwrap().clone();
         if gen > 0 && cfg.lint.enable {
             self.schedule_lint(&uri, gen, 0);
@@ -786,16 +890,21 @@ impl Inner {
         let Some(uri) = uri_of(&params).map(str::to_string) else {
             return;
         };
+        let stub = self.is_stub_uri(&uri);
         {
             let _guard = self.publish_lock.lock().unwrap();
             self.docs.lock().unwrap().remove(&uri);
             self.child_diags.lock().unwrap().remove(&uri);
-            self.send_notification(
-                "textDocument/publishDiagnostics",
-                json!({ "uri": uri, "diagnostics": [] }),
-            );
+            if !stub {
+                self.send_notification(
+                    "textDocument/publishDiagnostics",
+                    json!({ "uri": uri, "diagnostics": [] }),
+                );
+            }
         }
-        self.forward_raw(msg);
+        if !stub {
+            self.forward_raw(msg);
+        }
     }
 
     fn schedule_lint(&self, uri: &str, gen: u64, delay_ms: u64) {
@@ -804,6 +913,74 @@ impl Inner {
             gen,
             delay_ms,
         });
+    }
+
+    fn schedule_index(&self, root: PathBuf, load_std: bool, delay_ms: u64) {
+        if !self.opts.spawn_child {
+            return;
+        }
+        let _ = self.index_tx.send(IndexJob {
+            root,
+            load_std,
+            delay_ms,
+        });
+    }
+
+    fn is_stub_uri(&self, uri: &str) -> bool {
+        self.symbols.lock().unwrap().is_stub_uri(uri)
+    }
+
+    fn symbol_root_for(&self, uri: &str) -> Option<PathBuf> {
+        let doc_path = self
+            .docs
+            .lock()
+            .unwrap()
+            .get(uri)
+            .and_then(|d| d.path.clone());
+        if let Some(p) = doc_path.as_deref() {
+            if let Some(root) = lint::find_project_root(p) {
+                return Some(root);
+            }
+        }
+        let ws = self
+            .symbols
+            .lock()
+            .unwrap()
+            .ws_root()
+            .map(std::path::Path::to_path_buf);
+        if let Some(ws) = ws {
+            return Some(ws);
+        }
+        self.root
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|d| d.is_dir())
+            .cloned()
+    }
+
+    fn ensure_show_cached(&self, root: &std::path::Path, target: &str) {
+        if !self.opts.spawn_child {
+            return;
+        }
+        if self.symbols.lock().unwrap().has_show_cached(target) {
+            return;
+        }
+        let blood = self.resolve_blood();
+        match symbols::fetch_show_detail(&blood, root, target, &self.shutdown_requested) {
+            Ok(detail) => {
+                self.symbols
+                    .lock()
+                    .unwrap()
+                    .insert_show(target.to_string(), detail);
+            }
+            Err(_) => {
+                self.symbols
+                    .lock()
+                    .unwrap()
+                    .insert_show(target.to_string(), None);
+            }
+        }
     }
 
     // ----- feature handlers ------------------------------------------------
@@ -882,22 +1059,310 @@ impl Inner {
         json!([edit.to_value()])
     }
 
-    fn completion(&self, params: &Value) -> Value {
+    fn compute_completion(&self, uri: &str, pos: Position) -> Value {
+        let empty = json!({ "isIncomplete": false, "items": [] });
+        let enabled = self.config.lock().unwrap().completion.enable;
+        let text = {
+            let docs = self.docs.lock().unwrap();
+            match docs.get(uri) {
+                Some(doc) => doc.text.clone(),
+                None => return empty,
+            }
+        };
+        let idx = LineIndex::new(&text);
+        let offset = idx.offset(&text, pos.line, pos.character);
+        let symbols = self.symbols.lock().unwrap();
+        features::completion_with_symbols(&text, offset, enabled, Some(&symbols))
+    }
+
+    fn handle_completion(&self, id: &Value, params: &Value) {
         let empty = json!({ "isIncomplete": false, "items": [] });
         let Some(uri) = uri_of(params) else {
-            return empty;
+            self.send_response(id, empty);
+            return;
         };
         let Some(pos) = params.get("position").and_then(parse_position) else {
-            return empty;
+            self.send_response(id, empty);
+            return;
         };
         let enabled = self.config.lock().unwrap().completion.enable;
-        let docs = self.docs.lock().unwrap();
-        let Some(doc) = docs.get(uri) else {
-            return empty;
+        if !enabled {
+            self.send_response(id, empty);
+            return;
+        }
+        if self.opts.spawn_child {
+            let text = self
+                .docs
+                .lock()
+                .unwrap()
+                .get(uri)
+                .map(|d| d.text.clone());
+            if let Some(text) = text {
+                let idx = LineIndex::new(&text);
+                let offset = idx.offset(&text, pos.line, pos.character);
+                let prefix_start = {
+                    let b = text.as_bytes();
+                    let mut s = offset.min(b.len());
+                    while s > 0
+                        && (b[s - 1] == b'_' || b[s - 1].is_ascii_alphanumeric() || b[s - 1] >= 0x80)
+                    {
+                        s -= 1;
+                    }
+                    s
+                };
+                if prefix_start > 0 && text.as_bytes()[prefix_start - 1] == b'.' {
+                    let tokens = lex(&text);
+                    if !features::in_comment_or_string(&tokens, offset) {
+                        if let Some(dotted) = symbols::dotted_path_before_dot(&tokens, prefix_start)
+                        {
+                            let doc_ns = symbols::document_namespace(&tokens);
+                            let missing = self
+                                .symbols
+                                .lock()
+                                .unwrap()
+                                .missing_show_target(&dotted, doc_ns.as_deref());
+                            if let (Some(show_target), Some(root)) =
+                                (missing, self.symbol_root_for(uri))
+                            {
+                                let job = QueryJob::Completion {
+                                    id: id.clone(),
+                                    uri: uri.to_string(),
+                                    pos,
+                                    show_target,
+                                    root,
+                                };
+                                if self.query_tx.try_send(job).is_ok() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let r = self.compute_completion(uri, pos);
+        self.send_response(id, r);
+    }
+
+    fn compute_hover(&self, uri: &str, pos: Position) -> Value {
+        let text = {
+            let docs = self.docs.lock().unwrap();
+            match docs.get(uri) {
+                Some(doc) => doc.text.clone(),
+                None => return Value::Null,
+            }
         };
-        let idx = LineIndex::new(&doc.text);
-        let offset = idx.offset(&doc.text, pos.line, pos.character);
-        features::completion(&doc.text, offset, enabled)
+        let idx = LineIndex::new(&text);
+        let offset = idx.offset(&text, pos.line, pos.character);
+        let tokens = lex(&text);
+        if features::in_comment_or_string(&tokens, offset) {
+            return Value::Null;
+        }
+        let Some(seg) = symbols::qualified_segment_at_offset(&tokens, offset) else {
+            return Value::Null;
+        };
+        let doc_ns = symbols::document_namespace(&tokens);
+        let symbols = self.symbols.lock().unwrap();
+        symbols
+            .hover_for_segment(&seg, doc_ns.as_deref(), &text, &idx)
+            .unwrap_or(Value::Null)
+    }
+
+    fn handle_hover(self: &Arc<Self>, msg: &Value, id: &Value) {
+        let params = msg.get("params").unwrap_or(&Value::Null);
+        let Some(uri) = uri_of(params).map(str::to_string) else {
+            self.send_response(id, Value::Null);
+            return;
+        };
+        let Some(pos) = params.get("position").and_then(parse_position) else {
+            self.send_response(id, Value::Null);
+            return;
+        };
+
+        let stub = self.is_stub_uri(&uri);
+        let text = self.docs.lock().unwrap().get(&uri).map(|d| d.text.clone());
+        if let Some(text) = text {
+            let idx = LineIndex::new(&text);
+            let offset = idx.offset(&text, pos.line, pos.character);
+            let tokens = lex(&text);
+            if !features::in_comment_or_string(&tokens, offset) {
+                if let Some(seg) = symbols::qualified_segment_at_offset(&tokens, offset) {
+                    let doc_ns = symbols::document_namespace(&tokens);
+                    // For qualified dotted paths (e.g. `std.sys.Fs.read_text`), resolve
+                    // the exact segment under the cursor directly when known to the index
+                    // so `std`, `sys`, `Fs`, and `read_text` each show their own docs.
+                    if seg.total_segments >= 2 || stub {
+                        let (known, missing) = {
+                            let s = self.symbols.lock().unwrap();
+                            let known = s.knows_path(&seg.target_path, doc_ns.as_deref());
+                            let missing = if known {
+                                s.missing_show_target(&seg.target_path, doc_ns.as_deref())
+                            } else {
+                                None
+                            };
+                            (known, missing)
+                        };
+                        if known {
+                            if let (Some(show_target), Some(root)) =
+                                (missing, self.symbol_root_for(&uri))
+                            {
+                                let job = QueryJob::Hover {
+                                    id: id.clone(),
+                                    uri: uri.clone(),
+                                    pos,
+                                    show_target,
+                                    root,
+                                };
+                                if self.query_tx.try_send(job).is_ok() {
+                                    return;
+                                }
+                            }
+                            let res = self.compute_hover(&uri, pos);
+                            if !res.is_null() || stub {
+                                self.send_response(id, res);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if stub {
+            self.send_response(id, Value::Null);
+            return;
+        }
+        if self.child_alive.load(Ordering::SeqCst) {
+            self.forward_request(msg, id, PendingKind::Hover { uri, pos });
+        } else {
+            self.send_response(id, Value::Null);
+        }
+    }
+
+    fn resolve_hover_fallback(&self, id: &Value, uri: &str, pos: Position) {
+        let text = self.docs.lock().unwrap().get(uri).map(|d| d.text.clone());
+        if let Some(text) = text {
+            let idx = LineIndex::new(&text);
+            let offset = idx.offset(&text, pos.line, pos.character);
+            let tokens = lex(&text);
+            if !features::in_comment_or_string(&tokens, offset) {
+                if let Some(seg) = symbols::qualified_segment_at_offset(&tokens, offset) {
+                    let doc_ns = symbols::document_namespace(&tokens);
+                    let missing = self
+                        .symbols
+                        .lock()
+                        .unwrap()
+                        .missing_show_target(&seg.target_path, doc_ns.as_deref());
+                    if let (Some(show_target), Some(root)) = (missing, self.symbol_root_for(uri)) {
+                        let job = QueryJob::Hover {
+                            id: id.clone(),
+                            uri: uri.to_string(),
+                            pos,
+                            show_target,
+                            root,
+                        };
+                        if self.query_tx.try_send(job).is_ok() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        let res = self.compute_hover(uri, pos);
+        self.send_response(id, res);
+    }
+
+    fn compute_definition(&self, uri: &str, pos: Position) -> Value {
+        let text = {
+            let docs = self.docs.lock().unwrap();
+            match docs.get(uri) {
+                Some(doc) => doc.text.clone(),
+                None => return Value::Null,
+            }
+        };
+        let idx = LineIndex::new(&text);
+        let offset = idx.offset(&text, pos.line, pos.character);
+        let tokens = lex(&text);
+        if features::in_comment_or_string(&tokens, offset) {
+            return Value::Null;
+        }
+        let Some(seg) = symbols::qualified_segment_at_offset(&tokens, offset) else {
+            return Value::Null;
+        };
+        let doc_ns = symbols::document_namespace(&tokens);
+        let mut symbols = self.symbols.lock().unwrap();
+        symbols
+            .definition_for_segment(&seg, doc_ns.as_deref())
+            .unwrap_or(Value::Null)
+    }
+
+    fn handle_definition(self: &Arc<Self>, msg: &Value, id: &Value) {
+        let params = msg.get("params").unwrap_or(&Value::Null);
+        let Some(uri) = uri_of(params).map(str::to_string) else {
+            self.send_response(id, Value::Null);
+            return;
+        };
+        let Some(pos) = params.get("position").and_then(parse_position) else {
+            self.send_response(id, Value::Null);
+            return;
+        };
+        if self.is_stub_uri(&uri) {
+            self.resolve_definition_fallback(id, &uri, pos);
+            return;
+        }
+        if self.child_alive.load(Ordering::SeqCst) {
+            self.forward_request(msg, id, PendingKind::Definition { uri, pos });
+        } else {
+            self.send_response(id, Value::Null);
+        }
+    }
+
+    fn resolve_definition_fallback(&self, id: &Value, uri: &str, pos: Position) {
+        let text = self.docs.lock().unwrap().get(uri).map(|d| d.text.clone());
+        let Some(text) = text else {
+            self.send_response(id, Value::Null);
+            return;
+        };
+        let idx = LineIndex::new(&text);
+        let offset = idx.offset(&text, pos.line, pos.character);
+        let tokens = lex(&text);
+        if features::in_comment_or_string(&tokens, offset) {
+            self.send_response(id, Value::Null);
+            return;
+        }
+        let Some(seg) = symbols::qualified_segment_at_offset(&tokens, offset) else {
+            self.send_response(id, Value::Null);
+            return;
+        };
+        let doc_ns = symbols::document_namespace(&tokens);
+        let (known, missing) = {
+            let s = self.symbols.lock().unwrap();
+            let known = s.knows_path(&seg.target_path, doc_ns.as_deref());
+            let missing = if known {
+                s.missing_show_target(&seg.target_path, doc_ns.as_deref())
+            } else {
+                None
+            };
+            (known, missing)
+        };
+        if !known {
+            self.send_response(id, Value::Null);
+            return;
+        }
+        if let Some(root) = self.symbol_root_for(uri) {
+            let job = QueryJob::Definition {
+                id: id.clone(),
+                uri: uri.to_string(),
+                pos,
+                show_target: missing,
+                root,
+            };
+            if self.query_tx.try_send(job).is_ok() {
+                return;
+            }
+        }
+        let res = self.compute_definition(uri, pos);
+        self.send_response(id, res);
     }
 
     fn document_highlight(&self, params: &Value) -> Value {
@@ -1162,6 +1627,123 @@ fn lint_loop(inner: Arc<Inner>, rx: Receiver<LintJob>) {
     }
 }
 
+fn is_empty_location(result: Option<&Value>) -> bool {
+    match result {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(items)) => items.is_empty(),
+        _ => false,
+    }
+}
+
+fn index_loop(inner: Arc<Inner>, rx: Receiver<IndexJob>) {
+    let mut pending: Vec<IndexJob> = Vec::new();
+    loop {
+        if inner.shutdown_requested.load(Ordering::Relaxed) {
+            return;
+        }
+        let first = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(j) => j,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let wait = Duration::from_millis(first.delay_ms);
+        pending.push(first);
+        let deadline = Instant::now() + wait;
+        loop {
+            if inner.shutdown_requested.load(Ordering::Relaxed) {
+                return;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match rx.recv_timeout((deadline - now).min(Duration::from_millis(50))) {
+                Ok(j) => pending.push(j),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        let mut load_std = false;
+        let mut latest_root: Option<PathBuf> = None;
+        for job in pending.drain(..) {
+            load_std |= job.load_std;
+            latest_root = Some(job.root);
+        }
+        let Some(root) = latest_root else {
+            continue;
+        };
+        let blood = inner.resolve_blood();
+        if load_std && !inner.symbols.lock().unwrap().std_loaded() {
+            if let Ok(entries) =
+                symbols::fetch_map_symbols(&blood, &root, Some("std.*"), &inner.shutdown_requested)
+            {
+                inner.symbols.lock().unwrap().set_std_symbols(entries);
+            }
+        }
+        if inner.shutdown_requested.load(Ordering::Relaxed) {
+            return;
+        }
+        if root.join("package.blood").is_file() || root.join("workspace.blood").is_file() {
+            if let Ok(entries) =
+                symbols::fetch_map_symbols(&blood, &root, None, &inner.shutdown_requested)
+            {
+                inner
+                    .symbols
+                    .lock()
+                    .unwrap()
+                    .set_workspace_symbols(root, entries);
+            }
+        }
+    }
+}
+
+fn query_loop(inner: Arc<Inner>, rx: Receiver<QueryJob>) {
+    while !inner.shutdown_requested.load(Ordering::Relaxed) {
+        let job = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        match job {
+            QueryJob::Completion {
+                id,
+                uri,
+                pos,
+                show_target,
+                root,
+            } => {
+                inner.ensure_show_cached(&root, &show_target);
+                let result = inner.compute_completion(&uri, pos);
+                inner.send_response(&id, result);
+            }
+            QueryJob::Hover {
+                id,
+                uri,
+                pos,
+                show_target,
+                root,
+            } => {
+                inner.ensure_show_cached(&root, &show_target);
+                let result = inner.compute_hover(&uri, pos);
+                inner.send_response(&id, result);
+            }
+            QueryJob::Definition {
+                id,
+                uri,
+                pos,
+                show_target,
+                root,
+            } => {
+                if let Some(target) = show_target {
+                    inner.ensure_show_cached(&root, &target);
+                }
+                let result = inner.compute_definition(&uri, pos);
+                inner.send_response(&id, result);
+            }
+        }
+    }
+}
+
 fn code_action_loop(inner: Arc<Inner>, rx: Receiver<CodeActionJob>) {
     while !inner.shutdown_requested.load(Ordering::Relaxed) {
         let job = match rx.recv_timeout(Duration::from_millis(100)) {
@@ -1263,8 +1845,13 @@ fn handle_client_message(inner: &Arc<Inner>, msg: Value) {
                 }
             }
             "textDocument/completion" => {
-                let r = inner.completion(msg.get("params").unwrap_or(&Value::Null));
-                inner.send_response(&id, r);
+                inner.handle_completion(&id, msg.get("params").unwrap_or(&Value::Null));
+            }
+            "textDocument/hover" => {
+                inner.handle_hover(&msg, &id);
+            }
+            "textDocument/definition" => {
+                inner.handle_definition(&msg, &id);
             }
             "textDocument/documentHighlight" => {
                 let r = inner.document_highlight(msg.get("params").unwrap_or(&Value::Null));
@@ -1323,6 +1910,8 @@ fn handle_client_message(inner: &Arc<Inner>, msg: Value) {
 /// Runs the server on stdin/stdout until the client closes the stream.
 pub fn run(opts: ServerOptions) {
     let (tx, rx) = mpsc::channel::<LintJob>();
+    let (index_tx, index_rx) = mpsc::channel::<IndexJob>();
+    let (query_tx, query_rx) = mpsc::sync_channel::<QueryJob>(32);
     let (action_tx, action_rx) = mpsc::sync_channel(16);
     let inner = Arc::new(Inner {
         opts,
@@ -1331,6 +1920,7 @@ pub fn run(opts: ServerOptions) {
         config: Mutex::new(Config::default()),
         root: Mutex::new(None),
         docs: Mutex::new(HashMap::new()),
+        symbols: Mutex::new(SymbolIndex::new()),
         child_diags: Mutex::new(HashMap::new()),
         pending: Mutex::new(Pending::default()),
         child: Mutex::new(None),
@@ -1341,6 +1931,8 @@ pub fn run(opts: ServerOptions) {
         startup_warning: Mutex::new(None),
         shutdown_requested: AtomicBool::new(false),
         lint_tx: tx,
+        index_tx,
+        query_tx,
         action_tx,
         actions: Mutex::new(HashMap::new()),
         next_doc_gen: AtomicU64::new(0),
@@ -1351,6 +1943,16 @@ pub fn run(opts: ServerOptions) {
         .name("blood-lsp-lint".into())
         .spawn(move || lint_loop(lint_inner, rx))
         .expect("start lint worker");
+    let index_inner = inner.clone();
+    let index_worker = thread::Builder::new()
+        .name("blood-lsp-index".into())
+        .spawn(move || index_loop(index_inner, index_rx))
+        .expect("start index worker");
+    let query_inner = inner.clone();
+    let query_worker = thread::Builder::new()
+        .name("blood-lsp-query".into())
+        .spawn(move || query_loop(query_inner, query_rx))
+        .expect("start query worker");
     let action_inner = inner.clone();
     let action_worker = thread::Builder::new()
         .name("blood-lsp-actions".into())
@@ -1374,6 +1976,8 @@ pub fn run(opts: ServerOptions) {
     }
     inner.shutdown();
     let _ = action_worker.join();
+    let _ = query_worker.join();
+    let _ = index_worker.join();
     let _ = lint_worker.join();
 }
 

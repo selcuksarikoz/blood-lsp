@@ -38,6 +38,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("lint") => lint(&args[1..]),
+        Some("map") => map_cmd(&args[1..]),
+        Some("show") => show_cmd(&args[1..]),
         _ => {
             eprintln!("fake-blood: unsupported args {args:?}");
             ExitCode::from(2)
@@ -173,10 +175,14 @@ fn lsp() {
                 );
             }
             ("textDocument/definition", Some(id)) => {
-                let uri = msg["params"]["textDocument"]["uri"].clone();
-                send(
-                    &json!({"jsonrpc": "2.0", "id": id, "result": {"uri": uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}}}),
-                );
+                if flag("FAKE_BLOOD_NULL_DEF") {
+                    send(&json!({"jsonrpc": "2.0", "id": id, "result": null}));
+                } else {
+                    let uri = msg["params"]["textDocument"]["uri"].clone();
+                    send(
+                        &json!({"jsonrpc": "2.0", "id": id, "result": {"uri": uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}}}),
+                    );
+                }
             }
             ("textDocument/documentSymbol", Some(id)) => {
                 send(
@@ -360,4 +366,99 @@ fn line_col(text: &str, offset: usize) -> (usize, usize) {
     let line = before.matches('\n').count() + 1;
     let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
     (line, offset - line_start + 1)
+}
+
+fn map_cmd(args: &[String]) -> ExitCode {
+    if !flag("FAKE_BLOOD_SYMBOLS") {
+        return ExitCode::from(2);
+    }
+    let is_std = args.iter().any(|a| a == "std.*");
+    let sigs = if is_std {
+        json!([
+            {
+                "name": "std.sys.Fs",
+                "file": "std/sys/fs.blood",
+                "kind": "service",
+                "visibility": "pub",
+                "sig": "shareable service std.sys.Fs default SystemFs",
+                "doc": "Host filesystem access."
+            },
+            {
+                "name": "std.sys.MemFs",
+                "file": "std/sys/memfs.blood",
+                "kind": "layer",
+                "visibility": "pub",
+                "sig": "layer std.sys.MemFs: Fs",
+                "doc": "In-memory filesystem."
+            },
+            {
+                "name": "std.sys.Fs.copy_file",
+                "file": "std/sys/fs.blood",
+                "kind": "fn",
+                "visibility": "pub",
+                "sig": "fn std.sys.Fs.copy_file(r#from: str, to: str) -> u64",
+                "doc": "Copies a file."
+            },
+            {
+                "name": "std.num.parse_u64",
+                "file": "std/num.blood",
+                "kind": "fn",
+                "visibility": "pub",
+                "sig": "fn std.num.parse_u64(s: str) -> u64 fails { std.Overflow, std.Malformed }",
+                "doc": "Parses decimal u64."
+            }
+        ])
+    } else {
+        json!([
+            {
+                "name": "blood_demo.read_limit",
+                "file": "src/services.blood",
+                "kind": "fn",
+                "visibility": "pub",
+                "sig": "fn blood_demo.read_limit() -> u64 needs { std.sys.Fs }",
+                "doc": ""
+            }
+        ])
+    };
+    println!("{}", json!({"sigs": sigs}));
+    ExitCode::SUCCESS
+}
+
+fn show_cmd(args: &[String]) -> ExitCode {
+    if !flag("FAKE_BLOOD_SYMBOLS") {
+        return ExitCode::from(2);
+    }
+    let sym = args
+        .iter()
+        .rev()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .unwrap_or("");
+    if sym == "std.sys.Fs" {
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "name": "std.sys.Fs",
+                "file": "std/sys/fs.blood",
+                "sig": "shareable service std.sys.Fs default SystemFs",
+                "doc": "Host filesystem access.",
+                "member_docs": [
+                    {
+                        "name": "read_text",
+                        "ty": "fn read_text(path: str) -> str fails { IoError, std.Malformed }",
+                        "doc": "Reads a UTF-8 file."
+                    },
+                    {
+                        "name": "read_prealloc_fd",
+                        "ty": "priv fn read_prealloc_fd(_fd: std.os.Fd) -> u64",
+                        "doc": "Internal."
+                    }
+                ]
+            })
+        );
+        return ExitCode::SUCCESS;
+    }
+    println!("{}", json!({"ok": false}));
+    ExitCode::from(1)
 }
