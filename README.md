@@ -5,7 +5,7 @@
 A Zed extension with Blood syntax highlighting and a companion `blood-lsp` server.
 Repository: https://github.com/selcuksarikoz/blood-lsp
 
-The companion proxies `blood lsp --stdio` for hover, definitions, symbols and compiler diagnostics. It adds document/range formatting, lint diagnostics and live quick fixes, signature help, inlay hints, scope-aware references and workspace rename, document highlights, and a cached symbol index (via `blood map` / `blood show`) for dotted path completion (`std.`, `std.sys.`, `std.sys.Fs.`), built-in/inferred receiver method completion, shorthand `.Variant` and struct-literal completion, per-segment hover on qualified paths, and generated read-only `std` reference stubs for go-to-definition. The Zed extension also ships syntax-highlighted completion/symbol labels, gutter run buttons (`main`, `test`, `prop`), built-in Blood tasks, Vim text objects, 56 snippets, and official Dark/Light Blood file icon themes. Syntax queries are from Blood v0.0.26, with a pinned Tree-sitter grammar.
+The companion proxies `blood lsp --stdio` for hover, definitions, symbols and compiler diagnostics. It adds document/range formatting, lint diagnostics and live quick fixes, signature help, inlay hints, scope-aware references and workspace rename, document highlights, and a cached symbol index (via `blood map` / `blood show`) for dotted path completion (`std.`, `std.sys.`, `std.sys.Fs.`), built-in/inferred receiver method completion, shorthand `.Variant` and struct-literal completion, per-segment hover on qualified paths, and generated read-only `std` reference stubs for go-to-definition. The Zed extension also ships syntax-highlighted completion/symbol labels, gutter run buttons (`main`, `test`, `prop`), built-in Blood tasks, Vim text objects, and 56 snippets (the standalone Dark/Light Blood file icon theme extension lives under `editors/zed-icons/`). Syntax queries are from Blood v0.0.26, with a pinned Tree-sitter grammar.
 
 ## Installation
 
@@ -27,7 +27,7 @@ Add `~/.local/bin` to `PATH`, or configure `lsp.blood-lsp.binary.path` with the 
 
 ## File icon
 
-This extension includes **Blood Icons Dark** and **Blood Icons Light**, mapping `.blood` files to the official Blood droplet icon. After installing/rebuilding the extension, run `icon theme selector: toggle` in Zed's command palette and select the desired variant. Icon themes are selected separately from color themes and apply across the editor; this is not an override of your currently selected third-party icon theme.
+Zed requires icon theme extensions to be packaged separately from language extensions, so **Blood Icons Dark** and **Blood Icons Light** live as a standalone extension under [`editors/zed-icons/`](editors/zed-icons/). To install it locally, run `zed: install dev extension` and select `editors/zed-icons/`, then run `icon theme selector: toggle` in Zed's command palette and select the desired variant. Icon themes are selected separately from color themes and apply across the editor; this is not an override of your currently selected third-party icon theme.
 
 The **Select a Language** picker uses the same suffix-to-icon mapping (`blood`) and requires `file_finder.file_icons` to be enabled. Add these keys to your **user settings** to show the icon in the picker, file tree and tabs:
 

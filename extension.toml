@@ -1,6 +1,6 @@
 id = "blood"
 name = "Blood"
-description = "Blood language support: syntax highlighting, completion, navigation, signature help, inlay hints, references, rename, quick fixes, formatting, lint, runnables, snippets and icons"
+description = "Blood language support: syntax highlighting, completion, navigation, signature help, inlay hints, references, rename, quick fixes, formatting, lint, runnables and snippets"
 version = "0.2.0"
 schema_version = 1
 authors = ["Selcuk Sarikoz"]
