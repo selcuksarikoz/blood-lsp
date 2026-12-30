@@ -7,6 +7,7 @@
 mod config;
 mod features;
 mod formatter;
+mod hints;
 mod lexer;
 mod lint;
 mod member_completion;
@@ -17,6 +18,7 @@ mod server;
 mod symbols;
 mod text;
 mod types;
+mod workspace;
 
 const HELP: &str = "\
 blood-lsp — enhanced language server for Blood

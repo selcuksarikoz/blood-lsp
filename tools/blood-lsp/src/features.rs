@@ -272,9 +272,40 @@ pub fn completion_with_symbols(
                     dot_items =
                         sym_idx.complete_path(&dotted, prefix, doc_ns.as_deref(), &edit_range);
                 }
+                if dot_items.is_empty() {
+                    dot_items = crate::member_completion::complete_builtin_methods(
+                        text,
+                        &tokens,
+                        prefix_start,
+                        prefix,
+                        &edit_range,
+                        sym_idx,
+                    );
+                }
+                if dot_items.is_empty() {
+                    dot_items = crate::member_completion::complete_shorthand_variants(
+                        &tokens,
+                        prefix_start,
+                        prefix,
+                        &edit_range,
+                    );
+                }
             }
         }
         return json!({"isIncomplete": false, "items": dot_items});
+    }
+
+    // Struct literal field completion inside `Point { | }`.
+    if symbols.is_some() {
+        let struct_fields = crate::member_completion::complete_struct_literal_fields(
+            &tokens,
+            prefix_start,
+            prefix,
+            &edit_range,
+        );
+        if !struct_fields.is_empty() {
+            return json!({"isIncomplete": false, "items": struct_fields});
+        }
     }
 
     // Collect document identifiers with their use sites.

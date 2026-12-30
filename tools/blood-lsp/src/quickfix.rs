@@ -99,7 +99,29 @@ pub fn quick_fixes(
                     ));
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(suggested) = extract_did_you_mean(message) {
+                    let edit = TextEdit {
+                        range,
+                        new_text: suggested.clone(),
+                    };
+                    actions.push(make_quickfix(
+                        format!("Change to `{suggested}`"),
+                        uri,
+                        diag,
+                        vec![edit],
+                    ));
+                } else if let Some(field) = extract_missing_field(message) {
+                    if let Some(edit) = build_add_missing_field_edit(text, &idx, range, &field) {
+                        actions.push(make_quickfix(
+                            format!("Add missing field `{field}`"),
+                            uri,
+                            diag,
+                            vec![edit],
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -201,6 +223,55 @@ fn extract_convention_mode(message: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn extract_did_you_mean(message: &str) -> Option<String> {
+    backtick_after(message, "did you mean `").or_else(|| backtick_after(message, "Did you mean `"))
+}
+
+fn extract_missing_field(message: &str) -> Option<String> {
+    let raw = backtick_after(message, "missing field `")?;
+    if !raw.contains('.') {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+fn build_add_missing_field_edit(
+    text: &str,
+    idx: &LineIndex,
+    diag_range: Range,
+    field: &str,
+) -> Option<TextEdit> {
+    let (lo, hi) = diag_range.byte_span(text, idx);
+    let slice = text.get(lo..hi)?;
+    let rel_close = slice.rfind('}')?;
+    let close_byte = lo + rel_close;
+    let rel_open = slice[..rel_close].find('{')?;
+    let inner = slice[rel_open + 1..rel_close].trim();
+    let insert_byte = trim_ws_before(text, close_byte);
+    let new_text = if inner.is_empty() {
+        format!(" {field}: todo ")
+    } else if inner.ends_with(',') {
+        format!(" {field}: todo")
+    } else {
+        format!(", {field}: todo")
+    };
+    let (line, ch) = idx.position(text, insert_byte);
+    Some(TextEdit {
+        range: Range {
+            start: Position {
+                line,
+                character: ch,
+            },
+            end: Position {
+                line,
+                character: ch,
+            },
+        },
+        new_text,
+    })
 }
 
 fn extract_unused_binding(message: &str) -> Option<String> {

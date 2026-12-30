@@ -1,7 +1,7 @@
 id = "blood"
 name = "Blood"
-description = "Blood syntax, navigation, formatting and lint support"
-version = "0.1.0"
+description = "Blood language support: syntax highlighting, completion, navigation, signature help, inlay hints, references, rename, quick fixes, formatting, lint, runnables, snippets and icons"
+version = "0.2.0"
 schema_version = 1
 authors = ["Selcuk Sarikoz"]
 repository = "https://github.com/selcuksarikoz/blood-lsp"

@@ -1,0 +1,53 @@
+[
+  {
+    "label": "blood: run main",
+    "command": "blood",
+    "args": ["run", "$ZED_FILE"],
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "tags": ["blood-main"]
+  },
+  {
+    "label": "blood: test \"$ZED_CUSTOM_BLOOD_TEST\"",
+    "command": "blood",
+    "args": ["test", "$ZED_FILE", "-k", "$ZED_CUSTOM_BLOOD_TEST"],
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "tags": ["blood-test"]
+  },
+  {
+    "label": "blood: prop \"$ZED_CUSTOM_BLOOD_TEST\"",
+    "command": "blood",
+    "args": ["test", "$ZED_FILE", "-k", "$ZED_CUSTOM_BLOOD_TEST"],
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "tags": ["blood-prop"]
+  },
+  {
+    "label": "blood: test current file",
+    "command": "blood",
+    "args": ["test", "$ZED_FILE"],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "blood: test package",
+    "command": "blood",
+    "args": ["test"],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "blood: check package",
+    "command": "blood",
+    "args": ["check"],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "blood: lint package",
+    "command": "blood",
+    "args": ["lint"],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  },
+  {
+    "label": "blood: build package",
+    "command": "blood",
+    "args": ["build"],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  }
+]

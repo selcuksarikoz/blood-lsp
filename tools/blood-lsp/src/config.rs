@@ -80,6 +80,26 @@ impl Default for ToggleConfig {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct InlayHintsConfig {
+    pub enable: bool,
+    #[serde(alias = "type_hints")]
+    pub type_hints: bool,
+    #[serde(alias = "parameter_names")]
+    pub parameter_names: bool,
+}
+
+impl Default for InlayHintsConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            type_hints: true,
+            parameter_names: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
@@ -91,6 +111,8 @@ pub struct Config {
     pub completion: ToggleConfig,
     #[serde(alias = "document_highlight")]
     pub document_highlight: ToggleConfig,
+    #[serde(alias = "inlay_hints")]
+    pub inlay_hints: InlayHintsConfig,
 }
 
 impl Config {
@@ -158,6 +180,31 @@ impl Config {
         {
             if let Some(v) = d.get("enable").and_then(Value::as_bool) {
                 cfg.document_highlight.enable = v;
+            }
+        }
+        if let Some(h) = value
+            .get("inlayHints")
+            .or_else(|| value.get("inlay_hints"))
+            .and_then(Value::as_object)
+        {
+            if let Some(v) = h.get("enable").and_then(Value::as_bool) {
+                cfg.inlay_hints.enable = v;
+            }
+            if let Some(v) = h
+                .get("typeHints")
+                .or_else(|| h.get("type_hints"))
+                .or_else(|| h.get("types"))
+                .and_then(Value::as_bool)
+            {
+                cfg.inlay_hints.type_hints = v;
+            }
+            if let Some(v) = h
+                .get("parameterNames")
+                .or_else(|| h.get("parameter_names"))
+                .or_else(|| h.get("arguments"))
+                .and_then(Value::as_bool)
+            {
+                cfg.inlay_hints.parameter_names = v;
             }
         }
         cfg.formatter = cfg.formatter.sanitized();

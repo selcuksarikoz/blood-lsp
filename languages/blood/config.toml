@@ -11,4 +11,10 @@ brackets = [
   { start = "\"", end = "\"", close = true, newline = false, not_in = ["string"] },
 ]
 
+[overrides.comment]
+completion_query_characters = []
+
+[overrides.string]
+completion_query_characters = []
+
 # Blood has no /* */ comments, so no block comment pair here.

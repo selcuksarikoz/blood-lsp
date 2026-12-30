@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use crate::config::Config;
 use crate::features;
 use crate::formatter::{format_range, format_text};
+use crate::hints::{self, InlayHintOptions};
 use crate::lexer::lex;
 use crate::lint::{self, LintDiagnostic};
 use crate::quickfix;
@@ -25,6 +26,7 @@ use crate::rpc;
 use crate::symbols::{self, SymbolIndex};
 use crate::text::{uri_to_path, LineIndex};
 use crate::types::{parse_position, parse_range, Position, Range, TextEdit};
+use crate::workspace::{self, OpenDocSnapshot};
 
 const SERVER_NAME: &str = "blood-lsp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -68,6 +70,10 @@ pub fn our_capabilities() -> Value {
         "documentRangeFormattingProvider": true,
         "codeActionProvider": { "codeActionKinds": ["quickfix", "source.fixAll"] },
         "completionProvider": { "triggerCharacters": ["@", "."] },
+        "signatureHelpProvider": { "triggerCharacters": ["(", ","] },
+        "inlayHintProvider": true,
+        "referencesProvider": true,
+        "renameProvider": { "prepareProvider": true },
         "documentHighlightProvider": true,
     })
 }
@@ -259,6 +265,13 @@ enum QueryJob {
         uri: String,
         pos: Position,
         show_target: Option<String>,
+        root: PathBuf,
+    },
+    SignatureHelp {
+        id: Value,
+        uri: String,
+        pos: Position,
+        show_target: String,
         root: PathBuf,
     },
 }
@@ -1384,6 +1397,199 @@ impl Inner {
         json!(features::document_highlights(&doc.text, offset, enabled))
     }
 
+    fn compute_signature_help(&self, uri: &str, pos: Position) -> Value {
+        let text = {
+            let docs = self.docs.lock().unwrap();
+            match docs.get(uri) {
+                Some(doc) => doc.text.clone(),
+                None => return Value::Null,
+            }
+        };
+        let idx = LineIndex::new(&text);
+        let offset = idx.offset(&text, pos.line, pos.character);
+        let symbols = self.symbols.lock().unwrap();
+        hints::signature_help(&text, offset, Some(&symbols))
+    }
+
+    fn handle_signature_help(&self, id: &Value, params: &Value) {
+        let Some(uri) = uri_of(params) else {
+            self.send_response(id, Value::Null);
+            return;
+        };
+        let Some(pos) = params.get("position").and_then(parse_position) else {
+            self.send_response(id, Value::Null);
+            return;
+        };
+        if self.opts.spawn_child {
+            let text = self.docs.lock().unwrap().get(uri).map(|d| d.text.clone());
+            if let Some(text) = text {
+                let idx = LineIndex::new(&text);
+                let offset = idx.offset(&text, pos.line, pos.character);
+                let missing = {
+                    let s = self.symbols.lock().unwrap();
+                    hints::missing_show_target_for_signature(&text, offset, &s)
+                };
+                if let (Some(show_target), Some(root)) = (missing, self.symbol_root_for(uri)) {
+                    let job = QueryJob::SignatureHelp {
+                        id: id.clone(),
+                        uri: uri.to_string(),
+                        pos,
+                        show_target,
+                        root,
+                    };
+                    if self.query_tx.try_send(job).is_ok() {
+                        return;
+                    }
+                }
+            }
+        }
+        let res = self.compute_signature_help(uri, pos);
+        self.send_response(id, res);
+    }
+
+    fn inlay_hint(&self, params: &Value) -> Value {
+        let Some(uri) = uri_of(params) else {
+            return json!([]);
+        };
+        if self.is_stub_uri(uri) {
+            return json!([]);
+        }
+        let text = {
+            let docs = self.docs.lock().unwrap();
+            match docs.get(uri) {
+                Some(doc) => doc.text.clone(),
+                None => return json!([]),
+            }
+        };
+        let range = params
+            .get("range")
+            .and_then(parse_range)
+            .unwrap_or_else(|| {
+                let idx = LineIndex::new(&text);
+                let (el, ec) = idx.position(&text, text.len());
+                Range {
+                    start: Position {
+                        line: 0,
+                        character: 0,
+                    },
+                    end: Position {
+                        line: el,
+                        character: ec,
+                    },
+                }
+            });
+        let cfg = self.config.lock().unwrap().inlay_hints.clone();
+        let opts = InlayHintOptions {
+            enable: cfg.enable,
+            type_hints: cfg.type_hints,
+            parameter_names: cfg.parameter_names,
+        };
+        let symbols = self.symbols.lock().unwrap();
+        json!(hints::inlay_hints(&text, range, Some(&symbols), opts))
+    }
+
+    fn open_doc_snapshots(&self) -> Vec<OpenDocSnapshot> {
+        let docs = self.docs.lock().unwrap();
+        docs.iter()
+            .filter(|(uri, _)| !self.is_stub_uri(uri))
+            .map(|(uri, doc)| OpenDocSnapshot {
+                uri: uri.clone(),
+                path: doc.path.clone(),
+                version: doc.version,
+                text: doc.text.clone(),
+            })
+            .collect()
+    }
+
+    fn references(&self, params: &Value) -> Value {
+        let Some(uri) = uri_of(params) else {
+            return json!([]);
+        };
+        let Some(pos) = params.get("position").and_then(parse_position) else {
+            return json!([]);
+        };
+        let include_decl = params
+            .pointer("/context/includeDeclaration")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let text = {
+            let docs = self.docs.lock().unwrap();
+            match docs.get(uri) {
+                Some(doc) => doc.text.clone(),
+                None => return json!([]),
+            }
+        };
+        let idx = LineIndex::new(&text);
+        let offset = idx.offset(&text, pos.line, pos.character);
+        let root = self.symbol_root_for(uri);
+        let open = self.open_doc_snapshots();
+        json!(workspace::references(
+            uri,
+            &text,
+            offset,
+            include_decl,
+            root.as_deref(),
+            &open,
+        ))
+    }
+
+    fn prepare_rename(&self, params: &Value) -> Value {
+        let Some(uri) = uri_of(params) else {
+            return Value::Null;
+        };
+        if self.is_stub_uri(uri) {
+            return Value::Null;
+        }
+        let Some(pos) = params.get("position").and_then(parse_position) else {
+            return Value::Null;
+        };
+        let text = {
+            let docs = self.docs.lock().unwrap();
+            match docs.get(uri) {
+                Some(doc) => doc.text.clone(),
+                None => return Value::Null,
+            }
+        };
+        let idx = LineIndex::new(&text);
+        let offset = idx.offset(&text, pos.line, pos.character);
+        workspace::prepare_rename(&text, offset)
+    }
+
+    fn rename(&self, params: &Value) -> Result<Value, String> {
+        let uri = uri_of(params).ok_or_else(|| "missing document URI".to_string())?;
+        if self.is_stub_uri(uri) {
+            return Err("cannot rename inside read-only stdlib reference".into());
+        }
+        let pos = params
+            .get("position")
+            .and_then(parse_position)
+            .ok_or_else(|| "missing rename position".to_string())?;
+        let new_name = params
+            .get("newName")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing newName".to_string())?;
+        let text = {
+            let docs = self.docs.lock().unwrap();
+            docs.get(uri)
+                .map(|d| d.text.clone())
+                .ok_or_else(|| "document is not open".to_string())?
+        };
+        let idx = LineIndex::new(&text);
+        let offset = idx.offset(&text, pos.line, pos.character);
+        let root = self.symbol_root_for(uri);
+        let open = self.open_doc_snapshots();
+        let versioned = self.versioned_edits.load(Ordering::Relaxed);
+        workspace::rename(
+            uri,
+            &text,
+            offset,
+            new_name,
+            root.as_deref(),
+            &open,
+            versioned,
+        )
+    }
+
     /// Returns cached fix edits for the document version, running
     /// `blood lint --fix` when needed. `None` means no edits (or not possible).
     fn fix_edits_for(&self, uri: &str, cancelled: &AtomicBool) -> Option<Vec<TextEdit>> {
@@ -1782,6 +1988,17 @@ fn query_loop(inner: Arc<Inner>, rx: Receiver<QueryJob>) {
                 let result = inner.compute_definition(&uri, pos);
                 inner.send_response(&id, result);
             }
+            QueryJob::SignatureHelp {
+                id,
+                uri,
+                pos,
+                show_target,
+                root,
+            } => {
+                inner.ensure_show_cached(&root, &show_target);
+                let result = inner.compute_signature_help(&uri, pos);
+                inner.send_response(&id, result);
+            }
         }
     }
 }
@@ -1888,6 +2105,27 @@ fn handle_client_message(inner: &Arc<Inner>, msg: Value) {
             }
             "textDocument/completion" => {
                 inner.handle_completion(&id, msg.get("params").unwrap_or(&Value::Null));
+            }
+            "textDocument/signatureHelp" => {
+                inner.handle_signature_help(&id, msg.get("params").unwrap_or(&Value::Null));
+            }
+            "textDocument/inlayHint" => {
+                let r = inner.inlay_hint(msg.get("params").unwrap_or(&Value::Null));
+                inner.send_response(&id, r);
+            }
+            "textDocument/references" => {
+                let r = inner.references(msg.get("params").unwrap_or(&Value::Null));
+                inner.send_response(&id, r);
+            }
+            "textDocument/prepareRename" => {
+                let r = inner.prepare_rename(msg.get("params").unwrap_or(&Value::Null));
+                inner.send_response(&id, r);
+            }
+            "textDocument/rename" => {
+                match inner.rename(msg.get("params").unwrap_or(&Value::Null)) {
+                    Ok(edit) => inner.send_response(&id, edit),
+                    Err(message) => inner.send_error(&id, -32602, &message),
+                }
             }
             "textDocument/hover" => {
                 inner.handle_hover(&msg, &id);

@@ -547,11 +547,11 @@ fn initialize_merges_child_capabilities_and_forwards_requests() {
     assert_eq!(ws["result"], json!([]));
 
     // Unknown requests surface the child's error unchanged.
-    let rename = c.request(
-        "textDocument/rename",
-        json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 9}, "newName": "x"}),
+    let unknown = c.request(
+        "textDocument/moniker",
+        json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 9}}),
     );
-    assert_eq!(rename["error"]["code"], -32601);
+    assert_eq!(unknown["error"]["code"], -32601);
     // A cancellation notification must not disturb the connection.
     c.notify("$/cancelRequest", json!({"id": 999}));
     let hover2 = c.request(
@@ -670,21 +670,21 @@ fn initialize_without_child_serves_local_features_and_fallbacks() {
     );
     assert_eq!(
         c.request(
-            "textDocument/references",
-            json!({"textDocument": {"uri": uri}, "position": pos})
+            "textDocument/codeLens",
+            json!({"textDocument": {"uri": uri}})
         )["result"],
         json!([])
     );
-    let rename = c.request(
-        "textDocument/rename",
-        json!({"textDocument": {"uri": uri}, "position": pos, "newName": "g"}),
+    let unknown = c.request(
+        "textDocument/moniker",
+        json!({"textDocument": {"uri": uri}, "position": pos}),
     );
-    assert_eq!(rename["error"]["code"], -32601);
-    assert!(rename["error"]["message"]
+    assert_eq!(unknown["error"]["code"], -32601);
+    assert!(unknown["error"]["message"]
         .as_str()
         .unwrap()
         .contains("not supported"));
-    assert!(rename["error"]["message"]
+    assert!(unknown["error"]["message"]
         .as_str()
         .unwrap()
         .contains("blood lsp is not running"));
@@ -826,8 +826,11 @@ fn child_death_errors_pending_requests_and_falls_back() {
         );
         thread::sleep(Duration::from_millis(20));
     }
-    let rename = c.request("textDocument/rename", json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 0}, "newName": "x"}));
-    assert_eq!(rename["error"]["code"], -32601);
+    let unknown = c.request(
+        "textDocument/moniker",
+        json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 0}}),
+    );
+    assert_eq!(unknown["error"]["code"], -32601);
 
     // Local features keep working after the child is gone.
     let raw = "fn f(){\nlet x=1\n}\n";
@@ -2535,6 +2538,186 @@ fn real_blood_compiler_quick_fixes_work_on_unsaved_buffers() {
     let list4 = a4["result"].as_array().unwrap();
     assert!(!list4.is_empty(), "{a4}");
     assert_eq!(list4[0]["edit"]["changes"][&uri][0]["newText"], "mut ");
+
+    c.shutdown_and_exit();
+}
+
+#[test]
+fn signature_help_inlay_hints_references_rename_and_method_completion() {
+    let project = TempProject::new("full_ide");
+    let models = concat!(
+        "namespace demo\n\n",
+        "pub struct Point {\n",
+        "    pub x: i64\n",
+        "    pub y: i64\n",
+        "}\n\n",
+        "pub enum Status {\n",
+        "    Waiting\n",
+        "    Done\n",
+        "}\n\n",
+        "pub fn make_point(x_val: i64, y_val: i64) -> Point {\n",
+        "    Point { x: x_val, y: y_val }\n",
+        "}\n"
+    );
+    let main = concat!(
+        "namespace demo\n\n",
+        "pub fn use_all(values: Vec<str>, status: Status) {\n",
+        "    let pt = make_point(1, 2)\n",
+        "    let text = \"hello\"\n",
+        "    let _a = text.\n",
+        "    let _b = values.\n",
+        "    let _c = Point { x: 1, }\n",
+        "    match status {\n",
+        "        .\n",
+        "    }\n",
+        "}\n"
+    );
+    project.write("src/models.blood", models);
+    project.write("src/main.blood", main);
+    let models_uri = project.uri("src/models.blood");
+    let main_uri = project.uri("src/main.blood");
+
+    let mut c = Client::spawn(&["--no-child"], &[]);
+    let init = c.initialize(&project.root_uri(), json!({"lint": {"enable": false}}));
+    let caps = &init["result"]["capabilities"];
+    assert_eq!(caps["inlayHintProvider"], true);
+    assert_eq!(caps["referencesProvider"], true);
+    assert_eq!(caps["renameProvider"]["prepareProvider"], true);
+    assert_eq!(
+        caps["signatureHelpProvider"]["triggerCharacters"],
+        json!(["(", ","])
+    );
+
+    c.did_open(&models_uri, 1, models);
+    c.did_open(&main_uri, 1, main);
+
+    // 1. Signature help on `make_point(1, |2)` (in models.blood local call test).
+    let sig_src = format!("{models}\npub fn caller() {{ make_point(1, 2) }}\n");
+    c.did_change(&models_uri, 2, &sig_src);
+    let sig_line = models.lines().count() as u32 + 1;
+    let sig_col = "pub fn caller() { make_point(1, ".len() as u32;
+    let sh = c.request(
+        "textDocument/signatureHelp",
+        json!({"textDocument": {"uri": models_uri}, "position": {"line": sig_line, "character": sig_col}}),
+    );
+    assert_eq!(sh["result"]["activeParameter"], 1, "{sh}");
+    assert!(sh["result"]["signatures"][0]["label"]
+        .as_str()
+        .unwrap()
+        .contains("x_val: i64, y_val: i64"));
+
+    // 2. Inlay hints on `models_uri` show parameter names (`x_val: `, `y_val: `) and type hints.
+    let ih = c.request(
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": {"uri": models_uri},
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": sig_line + 1, "character": 0}}
+        }),
+    );
+    let hint_labels: Vec<&str> = ih["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["label"].as_str().unwrap())
+        .collect();
+    assert!(hint_labels.contains(&"x_val: "), "{hint_labels:?}");
+    assert!(hint_labels.contains(&"y_val: "), "{hint_labels:?}");
+
+    // 3. Cross-file references & rename of `Status`.
+    let refs = c.request(
+        "textDocument/references",
+        json!({
+            "textDocument": {"uri": models_uri},
+            "position": {"line": 7, "character": 10},
+            "context": {"includeDeclaration": true}
+        }),
+    );
+    assert_eq!(refs["result"].as_array().unwrap().len(), 2, "{refs}");
+
+    let prep = c.request(
+        "textDocument/prepareRename",
+        json!({"textDocument": {"uri": models_uri}, "position": {"line": 7, "character": 10}}),
+    );
+    assert_eq!(prep["result"]["placeholder"], "Status");
+
+    let ren = c.request(
+        "textDocument/rename",
+        json!({"textDocument": {"uri": models_uri}, "position": {"line": 7, "character": 10}, "newName": "State"}),
+    );
+    assert_eq!(
+        ren["result"]["changes"][&models_uri]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        ren["result"]["changes"][&main_uri]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 4. Built-in method completion on inferred `str` (`text.`) and typed `Vec<str>` (`values.`).
+    let text_comp = c.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": main_uri}, "position": {"line": 5, "character": 18}}),
+    );
+    let text_labels: Vec<&str> = text_comp["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["label"].as_str().unwrap())
+        .collect();
+    assert!(text_labels.contains(&"trim"), "{text_labels:?}");
+    assert!(text_labels.contains(&"split"), "{text_labels:?}");
+
+    let vec_comp = c.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": main_uri}, "position": {"line": 6, "character": 20}}),
+    );
+    let vec_labels: Vec<&str> = vec_comp["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["label"].as_str().unwrap())
+        .collect();
+    assert!(vec_labels.contains(&"get_view"), "{vec_labels:?}");
+    assert!(vec_labels.contains(&"push"), "{vec_labels:?}");
+
+    // 5. Shorthand `.Variant` completion in `match` (`models_uri` + `Some`/`None`).
+    let match_comp = c.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": main_uri}, "position": {"line": 9, "character": 9}}),
+    );
+    let match_labels: Vec<&str> = match_comp["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["label"].as_str().unwrap())
+        .collect();
+    assert!(match_labels.contains(&"Some"), "{match_labels:?}");
+
+    // 6. Struct literal field completion inside `Point { x: 1, | }` in same file.
+    let struct_src = format!("{models}\npub fn mk() -> Point {{ Point {{ x: 1, }} }}\n");
+    c.did_change(&models_uri, 3, &struct_src);
+    let st_col = "pub fn mk() -> Point { Point { x: 1, ".len() as u32;
+    let st_comp = c.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": models_uri}, "position": {"line": sig_line, "character": st_col}}),
+    );
+    let st_labels: Vec<&str> = st_comp["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        st_labels,
+        vec!["y"],
+        "already-initialized `x` skipped: {st_labels:?}"
+    );
 
     c.shutdown_and_exit();
 }
