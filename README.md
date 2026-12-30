@@ -5,7 +5,7 @@
 A Zed extension with Blood syntax highlighting and a companion `blood-lsp` server.
 Repository: https://github.com/selcuksarikoz/blood-lsp
 
-The companion proxies `blood lsp --stdio` for hover, definitions, symbols and compiler diagnostics. It adds document/range formatting, lint diagnostics and quick fixes, identifier completion and document highlights. Syntax queries are from Blood v0.0.26, with a pinned Tree-sitter grammar.
+The companion proxies `blood lsp --stdio` for hover, definitions, symbols and compiler diagnostics. It adds document/range formatting, lint diagnostics and quick fixes, document highlights, and a cached symbol index (via `blood map` / `blood show`) for dotted path completion (`std.`, `std.sys.`, `std.sys.Fs.`), per-segment hover on qualified paths, and generated read-only `std` reference stubs for go-to-definition. Syntax queries are from Blood v0.0.26, with a pinned Tree-sitter grammar.
 
 ## Local installation
 
@@ -221,7 +221,7 @@ cargo test --manifest-path tools/blood-lsp/Cargo.toml real_blood -- --ignored
 BLOOD_EXAMPLES=/path/to/examples cargo test --manifest-path tools/blood-lsp/Cargo.toml examples_are_idempotent -- --ignored
 ```
 
-Development installation and syntax highlighting have been verified in Zed. Hover, definition and lint/fix round-trip have passed real-toolchain protocol tests. Other editor interactions have not yet been fully verified.
+Development installation and syntax highlighting have been verified in Zed. Hover, definition, `std` path completion, per-segment hover, stub navigation and lint/fix round-trip have passed real-toolchain protocol tests. Other editor interactions have not yet been fully verified.
 
 The real-toolchain tests require `blood` on PATH. The normal suite uses a fake child process and does not require Blood.
 
@@ -243,7 +243,8 @@ For the Zed registry, publish this repository, verify a development install, and
 
 ## Limitations
 
-- Completion includes keywords, identifiers and public fields of same-file structs when the receiver has an explicit, simple type annotation (`p: Point`). Field suggestions respect basic block scopes and untyped shadowing. Inferred types, cross-file types, methods, generics and pattern/closure bindings need compiler-backed completion and are not implemented. Rename, references and semantic tokens are also not implemented by this companion.
+- Completion covers `@` attributes, keywords, document identifiers, public fields of same-file structs with explicit simple type annotations (`p: Point`, including functions with `needs`/`fails` clauses), and dotted namespaces/types/services/prelude paths (`std.`, `std.sys.`, `std.sys.Fs.`, `Vec.`, workspace namespaces) via a background `blood map --read-only-store` index and cached on-demand `blood show --read-only-store` member lookups. Inferred receiver types (e.g. `text.trim()`), instance methods on local variables, cross-file local struct fields, generics and pattern/closure bindings still need upstream compiler-backed completion and are not implemented. Rename, references and semantic tokens are also not implemented by this companion.
+- Qualified-path hover resolves individual indexed segments (`std`, `sys`, `Fs`, `read_text`) separately and forwards all other hover requests to `blood lsp --stdio`. Go-to-definition forwards to `blood lsp --stdio` first and falls back to generated read-only `.blood` reference stubs in a session temporary directory when upstream returns no location for `std` symbols or namespaces (stub files are excluded from compiler forwarding and linting).
 - Formatting is line-oriented and does not reflow code. Multiline literal content is preserved.
 - Lint reads disk content and runs only when it matches the buffer. `runOnChange` only re-lints once the buffer matches disk.
 - Quick fixes run on a single background worker with at most 16 queued requests. Cancellation, timeout and document generation checks prevent cancelled or stale results from being returned; clients supporting versioned workspace edits receive the source document version.
